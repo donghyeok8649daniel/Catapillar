@@ -1,0 +1,8 @@
+*.local.json
+models/
+*.pt
+*.onnx
+*.engine
+*.mp4
+*.avi
+__pycache__/

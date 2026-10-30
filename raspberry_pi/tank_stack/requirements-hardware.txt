@@ -1,0 +1,4 @@
+-r requirements.txt
+smbus2>=0.4.3,<1
+pyserial>=3.5,<4
+opencv-python-headless>=4.10,<5

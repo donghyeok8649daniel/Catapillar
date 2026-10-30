@@ -1,0 +1,61 @@
+{
+  "imu": {
+    "bus": 3,
+    "address": null,
+    "mount": [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+    "gyro_bias_dps": [0, 0, 0],
+    "accel_lpf_hz": 5.0,
+    "gyro_lpf_hz": 10.0,
+    "estimator": "auto",
+    "budget_ms": 4.0
+  },
+  "cameras": {
+    "front": {"kind": "opencv", "source": 0, "rotation_deg": 0},
+    "rear": {"kind": "opencv", "source": 1, "rotation_deg": 0}
+  },
+  "vision": {
+    "width": 640,
+    "height": 360,
+    "fps": 10,
+    "yolo": false,
+    "model_path": null,
+    "inference_hz": 2.0,
+    "imgsz": 320,
+    "confidence": 0.45,
+    "stop_classes": ["person", "car", "truck", "bus", "bicycle", "motorcycle", "dog", "cat"]
+  },
+  "motors": {
+    "protocol": "legacy_feed_ctrl",
+    "drive_port": null,
+    "steering_port": null,
+    "rpm_limit": 300.0,
+    "kinematics": null
+  },
+  "control": {
+    "max_speed_m_s": 0.25,
+    "max_yaw_rad_s": 0.6,
+    "max_accel_m_s2": 0.25,
+    "max_pitch_deg": 25.0,
+    "max_roll_deg": 20.0,
+    "speed_kp": 0.3,
+    "speed_ki": 0.1,
+    "yaw_kp": 0.2,
+    "grade_feedforward_m_s": 0.0,
+    "allow_inverted_drive": false,
+    "geofence_m": 3.0
+  },
+  "commissioning": {
+    "firmware_verified": false,
+    "encoders_verified": false,
+    "imu_calibration_verified": false,
+    "imu_mount_verified": false,
+    "mapping_verified": false,
+    "braking_verified": false,
+    "reverse_verified": false,
+    "independent_stop_verified": false,
+    "camera_latency_verified": false,
+    "range_sensor_verified": false,
+    "drive_board_id": null,
+    "steering_board_id": null
+  }
+}
