@@ -2,6 +2,10 @@
 
 작성일: 2026-10-30. **이 문서는 설계 제안이며 구현·장비 검증 완료를 의미하지 않는다.** Ethernet 성공 기준은 [매뉴얼](ethernet-camera-manual.ko.md)을 따른다.
 
+2026-11-01 구현 메모: M1·M2 초기 코드를 `laptop/`에 추가했다. Windows 일반 OpenCV wheel용
+GStreamer 로컬 JPEG bridge와 선택형 appsink backend를 제공한다. 설치·구현 범위와 검증 한계는
+[YOLO 실행 매뉴얼](yolo-laptop.ko.md)을 따른다. 아래 단계별 장비 완료 기준은 별도로 검증해야 한다.
+
 ## 1. 목표 및 설계 결정
 
 Pi는 카메라 캡처·전송과 최종 구동 제어를 담당하고, Windows 랩탑은 영상 수신·YOLO 추론·제어 판단·웹 UI 제공을 담당한다. 먼저 Ethernet에서 전체 루프를 완성하고 마지막에 영상·제어 주소를 Wi-Fi 주소로 전환한다. 통신 방식과 인식 로직을 동시에 바꾸지 않아 원인을 분리한다.
