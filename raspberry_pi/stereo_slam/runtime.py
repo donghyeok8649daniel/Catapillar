@@ -195,7 +195,7 @@ class Runtime:
                         directory.mkdir(parents=True, exist_ok=False)
                         with self.condition:
                             self.run_directory = str(directory)
-                        backend = ORBBackend(self.config, self.calibration, directory)
+                        backend = ORBBackend(self.config, self.calibration, directory, stop_event=self.stop_event)
                         self.backend, engine_epoch = backend, epoch
                         continue
                     with self.condition:
@@ -271,7 +271,7 @@ class Runtime:
                 self.writer.close()
                 self.writer = None
         if self.thread:
-            self.thread.join(timeout=3)
+            self.thread.join(timeout=15)
             if self.thread.is_alive() and self.backend is not None:
                 self.backend.process.terminate()
                 self.thread.join(timeout=12)

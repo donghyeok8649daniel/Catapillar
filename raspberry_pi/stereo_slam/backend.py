@@ -12,8 +12,9 @@ from .model import strict_json
 
 
 class ORBBackend:
-    def __init__(self, config, calibration, directory):
+    def __init__(self, config, calibration, directory, stop_event=None):
         self.calibration = calibration
+        self.stop_event = stop_event
         self.directory = Path(directory)
         executable = Path(config["bridge_executable"]).resolve()
         vocabulary = Path(config["orb_vocabulary"]).resolve()
@@ -23,9 +24,13 @@ class ORBBackend:
         self.settings.write_text(calibration.orb_settings(config["fps"]), encoding="utf-8")
         self.log = (self.directory/"orb-stderr.log").open("w", encoding="utf-8")
         self.events = queue.Queue(maxsize=8)
-        self.process = subprocess.Popen([str(executable), str(vocabulary), str(self.settings), str(self.directory/"orb")],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log, text=True, encoding="utf-8", bufsize=1,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        try:
+            self.process = subprocess.Popen([str(executable), str(vocabulary), str(self.settings), str(self.directory/"orb")],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log, text=True, encoding="utf-8", bufsize=1,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except BaseException:
+            self.log.close()
+            raise
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
         self.matcher = None
@@ -50,6 +55,8 @@ class ORBBackend:
     def _event(self, timeout=30):
         deadline = time.monotonic()+timeout
         while time.monotonic() < deadline:
+            if self.stop_event is not None and self.stop_event.is_set():
+                raise RuntimeError("SLAM processing cancelled during application shutdown")
             try:
                 event = self.events.get(timeout=.1)
                 if event.get("event") == "error":

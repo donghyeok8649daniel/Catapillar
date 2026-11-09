@@ -95,7 +95,7 @@ def decode_packet(body):
     if set(meta) != {"version", "session", "seq", "left_t", "right_t", "timestamp_kind", "imu"} or type(meta["version"]) is not int or meta["version"] != 1:
         raise ValueError("Unsupported stereo packet schema")
     session, seq = meta["session"], meta["seq"]
-    if not isinstance(session, str) or not 1 <= len(session) <= 64 or not all(c.isalnum() or c in "-_" for c in session):
+    if not isinstance(session, str) or not session.isascii() or not 1 <= len(session) <= 64 or not all(c.isalnum() or c in "-_" for c in session):
         raise ValueError("Invalid source session")
     if type(seq) is not int or not 1 <= seq < 2**53:
         raise ValueError("Invalid source sequence")

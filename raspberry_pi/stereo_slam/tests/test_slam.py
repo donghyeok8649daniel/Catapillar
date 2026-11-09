@@ -50,6 +50,10 @@ class PacketTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             replace(self.packet, imu=tuple(reversed(self.packet.imu))).encode()
 
+    def test_source_identifier_can_be_used_in_http_headers(self):
+        with self.assertRaises(ValueError):
+            replace(self.packet, session="카메라").encode()
+
     def test_duplicate_json_keys_rejected(self):
         meta = b'{"version":1,"version":1}'
         body = HEADER.pack(b"CSV1", len(meta), 4, 4)+meta+b"\xff\xd8\xff\xd9"*2
@@ -58,6 +62,11 @@ class PacketTests(unittest.TestCase):
 
 
 class SynchronizationTests(unittest.TestCase):
+    def test_nominal_20hz_float_roundoff_is_accepted(self):
+        buffer = IMUBuffer(.05)
+        buffer.append([IMUSample(1000+i*.05, (0, 0, 9.8), (0, 0, 0)) for i in range(10)])
+        self.assertEqual(len(buffer.interval(1000, 1000.45)), 10)
+
     def test_boundary_interpolation_and_retention(self):
         buffer = IMUBuffer(.2)
         buffer.append([IMUSample(t, (t, 0, 9.8), (0, 0, t)) for t in (0., .1, .2, .3)])
@@ -175,7 +184,7 @@ class DatasetAndRuntimeTests(unittest.TestCase):
         windows = []
 
         class SlowBackend:
-            def __init__(self, config, calibration, directory):
+            def __init__(self, config, calibration, directory, stop_event=None):
                 pass
 
             def process_frame(self, packet, imu, preview):

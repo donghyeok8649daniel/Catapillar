@@ -20,7 +20,7 @@ class IMUBuffer:
                 if sample.t in known and sample != known[sample.t]:
                     raise ValueError("Conflicting repeated IMU sample")
                 continue
-            if last is not None and sample.t - last.t > self.max_gap:
+            if last is not None and sample.t - last.t > self.max_gap + 1e-7:
                 raise ValueError("IMU sample gap exceeds configured limit")
             new.append(sample)
             last = sample
@@ -46,7 +46,7 @@ class IMUBuffer:
             raise ValueError("Cannot interpolate IMU boundary")
 
         window = [interpolate(start)] + [s for s in samples if start < s.t < end] + [interpolate(end)]
-        if any(b.t-a.t > self.max_gap for a, b in zip(window, window[1:])):
+        if any(b.t-a.t > self.max_gap + 1e-7 for a, b in zip(window, window[1:])):
             raise ValueError("IMU gap in preintegration interval")
         return window
 
