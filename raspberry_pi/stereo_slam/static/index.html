@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Caterpillar · Stereo SLAM</title>
+  <link rel="stylesheet" href="/app.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header>
+    <div class="brand"><span class="logo">C</span><div><strong>CATERPILLAR</strong><small>STEREO VISUAL–INERTIAL SLAM</small></div></div>
+    <div class="header-right"><span id="mode" class="badge">연결 대기</span><span class="link-state"><i id="link-dot"></i><span id="link-label">서버 확인 중</span></span></div>
+  </header>
+  <main>
+    <div class="page-title"><div><p class="eyebrow">PERCEPTION / MAPPING</p><h1>주변을 보고, 위치를 추정하다</h1><p>좌우 스테레오 영상과 IMU로 만드는 공간 지도</p></div><div class="actions"><button id="start" class="primary">추적 시작</button><button id="pause">추적 중지</button><button id="reset">새 지도</button></div></div>
+    <div id="notice" class="notice" role="status">센서 연결을 기다리고 있어요.</div>
+    <section class="metrics" aria-label="SLAM 상태">
+      <article><span>추적 상태</span><strong id="tracking">WAITING</strong><small id="tracking-detail">원본 영상 수신 대기</small></article>
+      <article><span>지도점</span><strong id="point-count">—</strong><small><b id="keyframe-count">0</b> keyframes · 현재 지도</small></article>
+      <article><span>좌우 시간차</span><strong id="skew">—<em>ms</em></strong><small id="clock-label">취득 시각 기준</small></article>
+      <article><span>IMU 샘플 주기</span><strong id="imu-rate">—<em>Hz</em></strong><small>가속도 m/s² · 각속도 rad/s</small></article>
+      <article><span>SLAM 처리 시간</span><strong id="processing">—<em>ms</em></strong><small id="queue-label">처리한 프레임 0</small></article>
+    </section>
+    <div class="workspace">
+      <div class="visuals">
+        <section class="panel map-panel">
+          <div class="panel-heading"><div><h2>공간 지도</h2><span class="caption">최적화된 키프레임 궤적과 희소 지도점</span></div><div class="map-tools"><label><input type="checkbox" id="follow" checked> 위치 따라가기</label><button id="home-view" title="지도 시점 초기화">시점 초기화</button></div></div>
+          <div class="map-container"><canvas id="map" aria-label="드래그로 회전하고 스크롤로 확대하는 3차원 지도"></canvas><div class="map-hint">드래그 회전 · 스크롤 확대</div><div class="map-legend"><span class="point-key">지도점</span><span class="path-key">키프레임 궤적</span><span class="pose-key">현재 카메라</span></div><span id="map-id" class="map-id">MAP —</span></div>
+          <div class="pose-row"><span>좌카메라 위치 <b id="position">—</b></span><span>자세 quaternion xyzw <b id="quaternion">—</b></span></div>
+        </section>
+        <section class="feeds" aria-label="스테레오 영상과 깊이">
+          <article class="panel feed"><div class="feed-heading"><h2>LEFT</h2><span id="left-seq">FRAME —</span></div><div class="image-box"><img id="left-image" alt="왼쪽 카메라 영상"><span class="image-status">프레임 대기</span></div><p>좌카메라 · 원본 영상</p></article>
+          <article class="panel feed"><div class="feed-heading"><h2>RIGHT</h2><span id="right-seq">FRAME —</span></div><div class="image-box"><img id="right-image" alt="오른쪽 카메라 영상"><span class="image-status">프레임 대기</span></div><p>우카메라 · 같은 쌍의 영상</p></article>
+          <article class="panel feed"><div class="feed-heading"><h2>DEPTH</h2><span id="depth-seq">FRAME —</span></div><div class="image-box"><img id="depth-image" alt="스테레오 깊이 미리보기"><span class="image-status">추적 시작 후 표시</span></div><p><span class="depth-gradient"></span>0.2 m → 10 m · 검정은 미측정</p></article>
+        </section>
+      </div>
+      <aside>
+        <section class="panel"><div class="panel-heading"><h2>센서 보정</h2><span id="ready-badge" class="mini-badge">준비 중</span></div><div id="checks" class="checks"></div><p class="aside-note">체커보드로 좌우 카메라를 보정하고, IMU 장착 변환과 시간차를 보정 파일에 입력해 주세요.</p><details><summary>보정 순서 보기</summary><ol><li>두 카메라를 고정하고 겹치는 시야를 확보해요.</li><li>체커보드를 다양한 각도로 움직이며 녹화해요.</li><li><code>calibrate-stereo</code>로 내부 파라미터와 카메라 간 변환을 계산해요.</li><li><code>imu-static</code>으로 정지 영점과 샘플 주기를 확인해요.</li><li>카메라–IMU 장착 변환, 시간차, 잡음 보정을 완료한 파일을 서버 설정에 지정해요.</li></ol></details></section>
+        <section class="panel"><div class="panel-heading"><h2>IMU</h2><span class="caption">센서 좌표</span></div><div class="imu-block"><span>가속도 · 중력 포함 <small>m/s²</small></span><b id="accel">—</b></div><div class="imu-block"><span>각속도 <small>rad/s</small></span><b id="gyro">—</b></div><div class="signal-row"><span>IMU 초기화</span><strong id="imu-init">대기</strong></div><div class="signal-row"><span>수신 후 경과</span><strong id="source-age">—</strong></div><div class="signal-row"><span>추정 후 경과</span><strong id="pose-age">—</strong></div></section>
+        <section class="panel"><div class="panel-heading"><h2>녹화와 내보내기</h2><span id="record-badge" class="record-badge">IDLE</span></div><p class="aside-note">좌우 원본과 SI 단위 IMU를 EuRoC 형식으로 저장해요.</p><button id="record" class="wide">● 녹화 시작</button><div class="export-actions"><button id="export-path">궤적 CSV</button><button id="export-map">지도 PLY</button></div><p id="record-path" class="file-path">저장 폴더 대기</p></section>
+      </aside>
+    </div>
+    <footer><span id="session">SOURCE —</span><span>WORLD 좌표 · 위치 단위 m · 지도 갱신 <b id="map-updates">0</b></span><span id="last-poll">연결 대기</span></footer>
+  </main>
+  <dialog id="auth"><form id="auth-form"><span class="logo">C</span><h2>Stereo SLAM 연결</h2><p>서버 터미널에 표시된 UI token을 입력하세요.</p><label for="token">UI token</label><input id="token" type="password" autocomplete="off" required><button class="primary" type="submit">연결</button><p id="auth-error" role="alert"></p></form></dialog>
+</body>
+</html>

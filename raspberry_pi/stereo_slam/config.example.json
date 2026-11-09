@@ -1,0 +1,18 @@
+{
+  "calibration": null,
+  "bridge_executable": null,
+  "orb_vocabulary": null,
+  "runs_directory": "raspberry_pi/stereo_slam/runs",
+  "max_stereo_skew_ms": 10.0,
+  "max_imu_gap_sec": 0.05,
+  "max_processing_age_sec": 1.0,
+  "allow_experimental_host_timestamps": false,
+  "depth_preview": true,
+  "left_camera": 0,
+  "right_camera": 1,
+  "width": 640,
+  "height": 480,
+  "fps": 15,
+  "imu_bus": 3,
+  "imu_rate_hz": 100
+}
