@@ -1,5 +1,6 @@
 """Headless stereo capture and paired RTP/JPEG transmission on wlan0."""
 import collections
+import base64
 import fcntl
 import ipaddress
 import json
@@ -14,6 +15,8 @@ import time
 import uuid
 
 import gi
+import cv2
+import numpy as np
 gi.require_version("Gst", "1.0")
 from gi.repository import Gst
 
@@ -47,6 +50,7 @@ def main():
     fifo = [collections.deque(maxlen=4), collections.deque(maxlen=4)]
     counts = [0, 0, 0, 0]
     latest = [0, 0]
+    snapshots = [None, None]
     last_slot = -1
     lock = threading.Lock()
     cameras, senders, sources = [], [], []
@@ -63,6 +67,7 @@ def main():
             with lock:
                 counts[i] += 1
                 latest[i] = time.monotonic_ns()
+                snapshots[i] = buf.copy()
                 fifo[i].append((stamp, buf.copy()))
                 while fifo[0] and fifo[1]:
                     ta, tb = fifo[0][0][0], fifo[1][0][0]
@@ -125,6 +130,7 @@ def main():
             period = now - clock
             with lock:
                 current, seen = counts.copy(), latest.copy()
+                images = snapshots.copy()
             age = [(now-v/1e9 if v else now-started/1e9) for v in seen]
             if max(age) > 8:
                 raise RuntimeError("Camera frames stalled")
@@ -141,7 +147,23 @@ def main():
                           capture_age_ms=[round(x*1000) for x in age],
                           wlan_mbps=round((tx-prev_bytes)*8/period/1e6,2), signal_dbm=signal_dbm,
                           uptime_s=round(now-started/1e9), imu=None, encoder=None)
-            sock.sendto(json.dumps(packet).encode(), (peer, 5004))
+            packet["cpu_temp_c"] = int(Path("/sys/class/thermal/thermal_zone0/temp").read_text()) / 1000
+            # Low-rate maintenance previews remain available even when no pair matches.
+            packet["previews"] = []
+            for buf in images:
+                small = None
+                if buf is not None:
+                    frame = cv2.imdecode(np.frombuffer(buf.extract_dup(0, buf.get_size()), np.uint8),
+                                         cv2.IMREAD_REDUCED_COLOR_4)
+                    if frame is not None:
+                        ok, jpg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 45])
+                        if ok:
+                            small = base64.b64encode(jpg).decode()
+                packet["previews"].append(small)
+            directory = Path(os.environ["RUNTIME_DIRECTORY"])
+            temporary = directory/"status.tmp"
+            temporary.write_text(json.dumps(packet))
+            temporary.replace(directory/"status.json")
             clock, prev, prev_bytes = now, current, tx
         if failures:
             raise RuntimeError(failures[0])

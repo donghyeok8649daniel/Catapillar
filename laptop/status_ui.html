@@ -20,15 +20,15 @@ async function poll(){
   el('link').textContent=live?'Pi 연결됨':'Pi 상태 수신 대기';el('link').className=live?'up':'warn';
   for(const [i,r] of ['A','B'].entries()){
    const fresh=s.age_ms[i]!==null && s.age_ms[i]<1200;
-   el('state'+r).textContent=fresh?'수신 중':'영상 지연 / 대기';el('state'+r).className=fresh?'up':'warn';
-   const img=el('img'+r);img.style.display=fresh?'block':'none';el('wait'+r).style.display=fresh?'none':'block';
-   if(fresh)img.src='/'+r+'.jpg?t='+Date.now();
+   el('state'+r).textContent=fresh?'RTP 수신 중':live?'Pi 진단 영상 · SSH':'영상 지연 / 대기';el('state'+r).className=fresh?'up':'warn';
+   const img=el('img'+r);img.style.display=fresh||live?'block':'none';el('wait'+r).style.display=fresh||live?'none':'block';
+   if(fresh||live)img.src=(fresh?'/':'/preview-')+r+'.jpg?t='+Date.now();
    el('detail'+r).textContent='Pi 취득 '+fmt(live?p.rates[i]:null)+' FPS · 노트북 디코딩 '+s.fps[i]+' FPS\n마지막 영상 '+fmt(s.age_ms[i])+' ms 전 · 불완전 RTP 프레임 '+s.errors[i];
   }
   el('made').textContent=fmt(live?p.rates[2]:null);el('pairs').textContent=s.pairs_hz;
   el('gap').textContent=Math.max(s.gap_ms,s.pair_age_ms||0)+' ms';
   el('network').textContent='Wi-Fi '+fmt(p.pi)+' · 신호 '+fmt(live?p.signal_dbm:null)+' dBm · 송신 '+fmt(live?p.wlan_mbps:null)+' Mbps\n서비스 '+fmt(p.version)+' · 상태 수신 '+fmt(s.heartbeat_ms)+' ms 전 · Pi 송신 큐 투입 '+fmt(live?p.rates[3]:null)+' 쌍/초';
-  el('sensors').textContent='IMU 미연결 · 엔코더 미연결\n허용 시차 '+fmt(p.skew_ms)+' ms · A 오프셋 '+fmt(p.offset_ms)+' ms · JPEG 품질 '+fmt(p.quality);
+  el('sensors').textContent='Pi CPU '+fmt(live?p.cpu_temp_c:null)+' °C · IMU 미연결 · 엔코더 미연결\n허용 시차 '+fmt(p.skew_ms)+' ms · A 오프셋 '+fmt(p.offset_ms)+' ms · JPEG 품질 '+fmt(p.quality);
  } catch(e){el('link').textContent='로컬 모니터 연결 끊김';el('link').className='warn'}
  setTimeout(poll,450);
 }

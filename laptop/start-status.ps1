@@ -18,5 +18,5 @@ $register = 'set -eu; umask 077; mkdir -p ~/.config/catapillar; f=$(mktemp ~/.co
 & ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o "HostKeyAlias=$knownHost" "$login@$piWifi" $register
 if ($LASTEXITCODE -ne 0) { throw "Could not register this laptop on the hotspot" }
 Write-Host "Open http://127.0.0.1:8765"
-& $Python (Join-Path $PSScriptRoot "status_ui.py") --bind $localWifi --pi $piWifi
+& $Python (Join-Path $PSScriptRoot "status_ui.py") --bind $localWifi --ssh $Pi
 exit $LASTEXITCODE

@@ -1,5 +1,6 @@
 """Windows localhost dashboard for Catapillar RTP/JPEG and Pi telemetry."""
 import argparse
+import base64
 from collections import OrderedDict, deque
 import ctypes as C
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -7,7 +8,8 @@ import json
 import os
 from pathlib import Path
 import shutil
-import socket
+import subprocess
+import shlex
 import threading
 import time
 
@@ -18,6 +20,9 @@ class Monitor:
         self.telemetry = {}
         self.status_time = 0
         self.pipeline_errors = [0, 0]
+        self.previews = [None, None]
+        self.pair_total = self.stalls = 0
+        self.max_gap = 0
         self.reset()
 
     def reset(self):
@@ -36,7 +41,11 @@ class Monitor:
             if key in other:
                 del other[key]
                 if self.complete:
-                    self.gaps.append((now, now-self.complete[-1]))
+                    gap = now-self.complete[-1]
+                    self.gaps.append((now, gap))
+                    self.stalls += int(gap >= .1)
+                    self.max_gap = max(self.max_gap, gap)
+                self.pair_total += 1
                 self.complete.append(now)
             else:
                 pending = self.waiting[channel]
@@ -44,20 +53,40 @@ class Monitor:
                 while len(pending) > 120:
                     pending.popitem(last=False)
 
-    def telemetry_loop(self, sock, peer):
+    def telemetry_loop(self, login):
+        # mtime changes only on publication. A stalled service cannot replay its last heartbeat.
+        remote = """import os,time,pathlib
+p=pathlib.Path('/run/catapillar-camera-'+os.environ['USER']+'/status.json')
+last=None
+while True:
+ try:
+  ts=p.stat().st_mtime_ns
+  if ts!=last:
+   print(p.read_text(),flush=True)
+   last=ts
+ except FileNotFoundError: pass
+ time.sleep(.35)
+"""
         while True:
-            data, addr = sock.recvfrom(8192)
-            if addr[0] != peer:
-                continue
             try:
-                packet = json.loads(data)
-                session = packet["session"]
-            except (ValueError, KeyError, TypeError):
-                continue
-            with self.lock:
-                if self.telemetry.get("session") != session:
-                    self.reset()
-                self.telemetry, self.status_time = packet, time.monotonic()
+                with subprocess.Popen(["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+                                       "-o", "ConnectTimeout=4", "-o", "ServerAliveInterval=3",
+                                       "-o", "ServerAliveCountMax=2", login,
+                                       "python3 -u -c "+shlex.quote(remote)], stdout=subprocess.PIPE,
+                                      stderr=subprocess.DEVNULL) as proc:
+                    for line in proc.stdout:
+                        packet = json.loads(line)
+                        images = [base64.b64decode(s) if s else None for s in packet.pop("previews")]
+                        with self.lock:
+                            if self.telemetry.get("session") != packet["session"]:
+                                self.reset()
+                                self.pair_total = self.stalls = 0
+                                self.max_gap = 0
+                            self.previews = images
+                            self.telemetry, self.status_time = packet, time.monotonic()
+            except (OSError, ValueError, KeyError):
+                pass
+            time.sleep(1)
 
     def status(self):
         now = time.monotonic()
@@ -70,6 +99,7 @@ class Monitor:
                         age_ms=[age(s) for s in self.decoded],
                         pairs_hz=sum(now-t < 2 for t in self.complete)/2,
                         pair_age_ms=age(self.complete), errors=self.pipeline_errors.copy(),
+                        total_pairs=self.pair_total, stalls=self.stalls, max_gap_ms=round(self.max_gap*1000),
                         gap_ms=round(1000*max((v for t,v in self.gaps if now-t<10), default=0)))
 
 
@@ -148,13 +178,11 @@ class Receiver:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bind", required=True, help="Laptop Wi-Fi IPv4")
-    parser.add_argument("--pi", required=True, help="Pi Wi-Fi IPv4")
+    parser.add_argument("--ssh", required=True, help="Pi SSH login and hostname")
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()
     monitor = Monitor()
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.bind((args.bind, 5004))
-    threading.Thread(target=monitor.telemetry_loop, args=(sock,args.pi), daemon=True).start()
+    threading.Thread(target=monitor.telemetry_loop, args=(args.ssh,), daemon=True).start()
     receiver = Receiver(monitor, args.bind)
     html = Path(__file__).with_name("status_ui.html").read_bytes()
 
@@ -167,9 +195,10 @@ def main():
                 body, mime = html, "text/html; charset=utf-8"
             elif route == "/status":
                 body, mime = json.dumps(monitor.status()).encode(), "application/json"
-            elif route in ("/A.jpg", "/B.jpg"):
+            elif route in ("/A.jpg", "/B.jpg", "/preview-A.jpg", "/preview-B.jpg"):
                 with monitor.lock:
-                    body = monitor.frames[int(route == "/B.jpg")]
+                    source = monitor.previews if route.startswith("/preview-") else monitor.frames
+                    body = source[int(route.endswith("B.jpg"))]
                 if not body:
                     self.send_error(503); return
                 mime = "image/jpeg"
@@ -186,7 +215,6 @@ def main():
     finally:
         for p in receiver.pipelines:
             receiver.set_state(p, 1)
-        sock.close()
 
 
 if __name__ == "__main__":
