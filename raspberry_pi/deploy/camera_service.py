@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import signal
 import socket
+import socketserver
 import struct
 import subprocess
 import threading
@@ -37,6 +38,9 @@ def main():
     tolerance = int(os.environ["SKEW_MS"]) * 1_000_000
     offset = int(os.environ["OFFSET_A_MS"]) * 1_000_000
     limit = int(os.environ["PAIR_HZ"])
+    transport = os.environ.get("MEDIA_TRANSPORT", "rtp")
+    if transport not in ("rtp", "ssh"):
+        raise ValueError("Unknown media transport")
     if not (1 <= quality <= 100 and 1 <= limit <= 30 and tolerance > 0):
         raise ValueError("Invalid camera settings")
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -53,9 +57,35 @@ def main():
     snapshots = [None, None]
     last_slot = -1
     lock = threading.Lock()
+    available = threading.Condition(lock)
+    newest = [None]
     cameras, senders, sources = [], [], []
     failures = []
 
+    class PairReader(socketserver.StreamRequestHandler):
+        def handle(self):
+            self.connection.settimeout(12)
+            previous = -1
+            try:
+                while self.rfile.read(1) == b"N":
+                    with available:
+                        available.wait_for(lambda: newest[0] and newest[0][0] != previous, timeout=1)
+                        item = newest[0]
+                    if not item or item[0] == previous:
+                        self.wfile.write(struct.pack("!QII", 0, 0, 0))
+                        continue
+                    previous, a, b = item
+                    self.wfile.write(struct.pack("!QII", previous, len(a), len(b)))
+                    self.wfile.write(a)
+                    self.wfile.write(b)
+            except (OSError, TimeoutError):
+                pass
+
+    class LocalServer(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    server = None
     def capture(sink, i):
         nonlocal last_slot
         try:
@@ -83,6 +113,11 @@ def main():
                     if slot <= last_slot:
                         continue
                     last_slot = slot
+                    if transport == "ssh":
+                        newest[0] = (elapsed, *(frame.extract_dup(0,frame.get_size()) for frame in pair))
+                        counts[3] += 1
+                        available.notify_all()
+                        continue
                     # One producer: admit or drop both before either queue fills.
                     if any(src.get_property("current-level-buffers") >= 2 for src in sources):
                         continue
@@ -99,6 +134,9 @@ def main():
             return Gst.FlowReturn.ERROR
 
     try:
+        if transport == "ssh":
+            server = LocalServer(("127.0.0.1", 18766), PairReader)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
         for i, key in enumerate(("CAM_A", "CAM_B")):
             device = os.environ[key]
             if not Path(device).exists():
@@ -108,8 +146,9 @@ def main():
                 f'caps="image/jpeg,width=1280,height=720,framerate={limit}/1" '
                 f'! rtpjpegpay timestamp-offset=0 perfect-rtptime=false '
                 f'! udpsink host={peer} bind-address={local} port={5000+2*i} sync=false async=false')
-            senders.append(sender)
-            sources.append(sender.get_by_name("src"))
+            if transport == "rtp":
+                senders.append(sender)
+                sources.append(sender.get_by_name("src"))
             cam = Gst.parse_launch(
                 f'v4l2src device="{device}" ! image/jpeg,width=1280,height=720,framerate=30/1 '
                 f'! jpegdec ! jpegenc quality={quality} ! appsink name=cap emit-signals=true '
@@ -142,7 +181,7 @@ def main():
             tx = int(Path("/sys/class/net/wlan0/statistics/tx_bytes").read_text())
             wireless = Path("/proc/net/wireless").read_text().splitlines()
             signal_dbm = next((float(r.split()[3]) for r in wireless if "wlan0:" in r), None)
-            packet = dict(session=session, version=revision, pi=local, quality=quality,
+            packet = dict(session=session, version=revision, pi=local, quality=quality, transport=transport,
                           offset_ms=offset//1000000, skew_ms=tolerance//1000000,
                           rates=[round((v-w)/period,2) for v,w in zip(current,prev)],
                           capture_age_ms=[round(x*1000) for x in age],
@@ -172,6 +211,9 @@ def main():
         for p in cameras + senders:
             p.set_state(Gst.State.NULL)
         sock.close()
+        if server:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":

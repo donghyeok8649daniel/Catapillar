@@ -10,6 +10,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import shlex
+import struct
 import threading
 import time
 
@@ -184,15 +185,67 @@ class Receiver:
                 raise RuntimeError(f"Cannot receive UDP port {5000+2*i}")
 
 
+def receive_ssh_pairs(monitor, login):
+    import cv2
+    import numpy as np
+    # A single outstanding request bounds backlog on congested hotspots.
+    # Discover wlan0 through mDNS SSH, then force the media connection to its Wi-Fi address.
+    options = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+               "-o", "ConnectTimeout=4", "-o", "ServerAliveInterval=3", "-o", "ServerAliveCountMax=2"]
+    user, host = login.rsplit("@", 1)
+    while True:
+        proc = None
+        try:
+            addresses = subprocess.check_output(options+[login, "ip -j -4 addr show wlan0"],
+                                                timeout=8, stderr=subprocess.DEVNULL)
+            peer = json.loads(addresses)[0]["addr_info"][0]["local"]
+            proc = subprocess.Popen(options+["-o", "HostKeyAlias="+host, "-W", "127.0.0.1:18766",
+                                             user+"@"+peer], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL)
+            while True:
+                proc.stdin.write(b"N")
+                proc.stdin.flush()
+                header = proc.stdout.read(16)
+                if len(header)!=16:
+                    break
+                key, la, lb = struct.unpack("!QII", header)
+                if not la and not lb:
+                    continue
+                if not (0 < la <= 4194304 and 0 < lb <= 4194304):
+                    raise ValueError("Invalid JPEG lengths")
+                for i, length in enumerate((la,lb)):
+                    data = proc.stdout.read(length)
+                    if len(data)!=length:
+                        raise OSError("Interrupted pair")
+                    frame = cv2.imdecode(np.frombuffer(data,np.uint8),cv2.IMREAD_REDUCED_COLOR_2)
+                    if frame is None:
+                        with monitor.lock:
+                            monitor.pipeline_errors[i]+=1
+                    else:
+                        monitor.frame(i,key,data)
+        except (OSError, ValueError, IndexError, KeyError, subprocess.SubprocessError):
+            pass
+        finally:
+            if proc:
+                proc.kill()
+                proc.communicate()
+        time.sleep(1)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bind", required=True, help="Laptop Wi-Fi IPv4")
     parser.add_argument("--ssh", required=True, help="Pi SSH login and hostname")
+    parser.add_argument("--transport", choices=("ssh","rtp"), default="ssh")
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()
     monitor = Monitor()
     threading.Thread(target=monitor.telemetry_loop, args=(args.ssh,), daemon=True).start()
-    receiver = Receiver(monitor, args.bind)
+    receiver = None
+    if args.transport == "rtp":
+        receiver = Receiver(monitor, args.bind)
+    else:
+        threading.Thread(target=receive_ssh_pairs,args=(monitor,args.ssh),daemon=True).start()
     html = Path(__file__).with_name("status_ui.html").read_bytes()
 
     class Handler(BaseHTTPRequestHandler):
@@ -222,8 +275,9 @@ def main():
     try:
         ThreadingHTTPServer(("127.0.0.1", args.port), Handler).serve_forever()
     finally:
-        for p in receiver.pipelines:
-            receiver.set_state(p, 1)
+        if receiver:
+            for p in receiver.pipelines:
+                receiver.set_state(p, 1)
 
 
 if __name__ == "__main__":
