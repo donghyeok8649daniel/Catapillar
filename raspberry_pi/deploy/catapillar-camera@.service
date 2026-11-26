@@ -1,0 +1,18 @@
+[Unit]
+Description=Catapillar stereo camera stream
+After=NetworkManager.service
+StartLimitIntervalSec=0
+
+[Service]
+User=%i
+WorkingDirectory=/home/%i/Catapillar
+EnvironmentFile=/home/%i/Catapillar/raspberry_pi/deploy/cameras.env
+EnvironmentFile=/etc/catapillar/camera-service.env
+ExecStart=/usr/bin/python3 -u raspberry_pi/deploy/camera_service.py
+Restart=always
+RestartSec=4
+TimeoutStopSec=6
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
