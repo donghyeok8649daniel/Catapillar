@@ -48,7 +48,7 @@ def main():
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     fifo = [collections.deque(maxlen=4), collections.deque(maxlen=4)]
-    counts = [0, 0, 0, 0]
+    counts = [0, 0, 0, 0, 0]
     latest = [0, 0]
     snapshots = [None, None]
     last_slot = -1
@@ -77,6 +77,7 @@ def main():
                         continue
                     pair = [q.popleft()[1] for q in fifo]
                     counts[2] += 1
+                    counts[4] += int(abs(ta-tb) <= 10_000_000)
                     elapsed = max(ta, tb) - started
                     slot = elapsed * limit // Gst.SECOND
                     if slot <= last_slot:
@@ -118,7 +119,7 @@ def main():
         for p in senders + cameras:
             if p.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
                 raise RuntimeError("Camera or RTP pipeline failed to start")
-        prev = [0]*4
+        prev = [0]*5
         clock = time.monotonic()
         prev_bytes = int(Path("/sys/class/net/wlan0/statistics/tx_bytes").read_text())
         while not stop.wait(1):

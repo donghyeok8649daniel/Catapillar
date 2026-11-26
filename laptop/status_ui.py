@@ -55,16 +55,24 @@ class Monitor:
 
     def telemetry_loop(self, login):
         # mtime changes only on publication. A stalled service cannot replay its last heartbeat.
-        remote = """import os,time,pathlib
+        remote = """import os,time,pathlib,json,subprocess
 p=pathlib.Path('/run/catapillar-camera-'+os.environ['USER']+'/status.json')
-last=None
+unit='catapillar-camera@'+os.environ['USER']
+last=None; check=0; health={}
 while True:
+ if time.monotonic()>=check:
+  fields=subprocess.check_output(['systemctl','show',unit,'-p','SubState','-p','NRestarts'],text=True)
+  health=dict(line.split('=',1) for line in fields.splitlines() if '=' in line)
+  check=time.monotonic()+2
  try:
-  ts=p.stat().st_mtime_ns
+  ts=p.stat().st_mtime
+  if time.time()-ts>4: raise FileNotFoundError
   if ts!=last:
-   print(p.read_text(),flush=True)
-   last=ts
- except FileNotFoundError: pass
+   value=json.loads(p.read_text());value['service']=health
+   print(json.dumps(value),flush=True);last=ts
+ except FileNotFoundError:
+  print(json.dumps(dict(session=None,service=health,previews=[None,None])),flush=True)
+  time.sleep(1)
  time.sleep(.35)
 """
         while True:
@@ -80,6 +88,7 @@ while True:
                         with self.lock:
                             if self.telemetry.get("session") != packet["session"]:
                                 self.reset()
+                                self.pipeline_errors = [0, 0]
                                 self.pair_total = self.stalls = 0
                                 self.max_gap = 0
                             self.previews = images
