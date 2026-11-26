@@ -6,6 +6,7 @@ import ctypes as C
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import queue
 from pathlib import Path
 import shutil
 import subprocess
@@ -185,9 +186,64 @@ class Receiver:
                 raise RuntimeError(f"Cannot receive UDP port {5000+2*i}")
 
 
-def receive_ssh_pairs(monitor, login):
+def stream_ssh_pairs(proc, monitor):
     import cv2
     import numpy as np
+
+    pending = queue.Queue(maxsize=4)
+
+    def decode():
+        while True:
+            item = pending.get()
+            if item is None:
+                return
+            key, images = item
+            for channel, jpeg in enumerate(images):
+                try:
+                    frame = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_REDUCED_COLOR_2)
+                except cv2.error:
+                    frame = None
+                if frame is None:
+                    with monitor.lock:
+                        monitor.pipeline_errors[channel] += 1
+                else:
+                    monitor.frame(channel, key, jpeg)
+
+    def request():
+        proc.stdin.write(b"N")
+        proc.stdin.flush()
+
+    worker = threading.Thread(target=decode, name="stereo-jpeg-decode", daemon=True)
+    worker.start()
+    try:
+        request()
+        while True:
+            header = proc.stdout.read(16)
+            if len(header) != 16:
+                break
+            key, left_size, right_size = struct.unpack("!QII", header)
+            if not left_size and not right_size:
+                request()
+                continue
+            images = []
+            for size in (left_size, right_size):
+                if not 0 < size <= 4194304:
+                    raise ValueError("Invalid JPEG length")
+                jpeg = proc.stdout.read(size)
+                if len(jpeg) != size:
+                    raise OSError("Interrupted pair")
+                images.append(jpeg)
+            try:
+                request()
+            finally:
+                # Preserve the fully received pair even if the next request fails.
+                pending.put((key, images))
+    finally:
+        pending.put(None)
+        worker.join()
+
+
+def receive_ssh_pairs(monitor, login):
     # A single outstanding request bounds backlog on congested hotspots.
     # Discover wlan0 through mDNS SSH, then force the media connection to its Wi-Fi address.
     options = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
@@ -202,27 +258,7 @@ def receive_ssh_pairs(monitor, login):
             proc = subprocess.Popen(options+["-o", "HostKeyAlias="+host, "-W", "127.0.0.1:18766",
                                              user+"@"+peer], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                     stderr=subprocess.DEVNULL)
-            while True:
-                proc.stdin.write(b"N")
-                proc.stdin.flush()
-                header = proc.stdout.read(16)
-                if len(header)!=16:
-                    break
-                key, la, lb = struct.unpack("!QII", header)
-                if not la and not lb:
-                    continue
-                if not (0 < la <= 4194304 and 0 < lb <= 4194304):
-                    raise ValueError("Invalid JPEG lengths")
-                for i, length in enumerate((la,lb)):
-                    data = proc.stdout.read(length)
-                    if len(data)!=length:
-                        raise OSError("Interrupted pair")
-                    frame = cv2.imdecode(np.frombuffer(data,np.uint8),cv2.IMREAD_REDUCED_COLOR_2)
-                    if frame is None:
-                        with monitor.lock:
-                            monitor.pipeline_errors[i]+=1
-                    else:
-                        monitor.frame(i,key,data)
+            stream_ssh_pairs(proc, monitor)
         except (OSError, ValueError, IndexError, KeyError, subprocess.SubprocessError):
             pass
         finally:

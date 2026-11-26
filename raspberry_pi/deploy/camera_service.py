@@ -55,9 +55,9 @@ def main():
     counts = [0, 0, 0, 0, 0]
     latest = [0, 0]
     snapshots = [None, None]
-    last_slot = -1
-    lock = threading.Lock()
-    available = threading.Condition(lock)
+    queue_locks = [threading.Lock(), threading.Lock()]
+    ready = threading.Event()
+    available = threading.Condition()
     newest = [None]
     cameras, senders, sources = [], [], []
     failures = []
@@ -87,38 +87,55 @@ def main():
 
     server = None
     def capture(sink, i):
-        nonlocal last_slot
         try:
             sample = sink.emit("pull-sample")
             if sample is None:
                 return Gst.FlowReturn.EOS
             buf = sample.get_buffer()
             stamp = cameras[i].get_base_time() + buf.pts
-            with lock:
+            with queue_locks[i]:
                 counts[i] += 1
                 latest[i] = time.monotonic_ns()
                 snapshots[i] = buf.copy()
                 fifo[i].append((stamp, buf.copy()))
-                while fifo[0] and fifo[1]:
-                    ta, tb = fifo[0][0][0], fifo[1][0][0]
-                    delta = ta + offset - tb
-                    if abs(delta) > tolerance:
-                        fifo[int(delta > 0)].popleft()
-                        continue
-                    pair = [q.popleft()[1] for q in fifo]
-                    counts[2] += 1
-                    counts[4] += int(abs(ta-tb) <= 10_000_000)
+            ready.set()
+            return Gst.FlowReturn.OK
+        except Exception as error:
+            failures.append(str(error))
+            stop.set()
+            return Gst.FlowReturn.ERROR
+
+    def match():
+        last_slot = -1
+        try:
+            while not stop.is_set():
+                ready.wait()
+                ready.clear()
+                while not stop.is_set():
+                    with queue_locks[0], queue_locks[1]:
+                        if not fifo[0] or not fifo[1]:
+                            break
+                        ta, tb = fifo[0][0][0], fifo[1][0][0]
+                        delta = ta + offset - tb
+                        if abs(delta) > tolerance:
+                            fifo[int(delta > 0)].popleft()
+                            continue
+                        pair = [q.popleft()[1] for q in fifo]
+                    with available:
+                        counts[2] += 1
+                        counts[4] += int(abs(ta-tb) <= 10_000_000)
                     elapsed = max(ta, tb) - started
                     slot = elapsed * limit // Gst.SECOND
                     if slot <= last_slot:
                         continue
                     last_slot = slot
                     if transport == "ssh":
-                        newest[0] = (elapsed, *(frame.extract_dup(0,frame.get_size()) for frame in pair))
-                        counts[3] += 1
-                        available.notify_all()
+                        item = (elapsed, *(frame.extract_dup(0, frame.get_size()) for frame in pair))
+                        with available:
+                            newest[0] = item
+                            counts[3] += 1
+                            available.notify_all()
                         continue
-                    # One producer: admit or drop both before either queue fills.
                     if any(src.get_property("current-level-buffers") >= 2 for src in sources):
                         continue
                     for src, frame in zip(sources, pair):
@@ -126,13 +143,13 @@ def main():
                         out.pts = out.dts = elapsed
                         if src.emit("push-buffer", out) != Gst.FlowReturn.OK:
                             raise RuntimeError("RTP output stopped")
-                    counts[3] += 1
-            return Gst.FlowReturn.OK
+                    with available:
+                        counts[3] += 1
         except Exception as error:
             failures.append(str(error))
             stop.set()
-            return Gst.FlowReturn.ERROR
 
+    matcher = threading.Thread(target=match, name="stereo-matcher")
     try:
         if transport == "ssh":
             server = LocalServer(("127.0.0.1", 18766), PairReader)
@@ -155,6 +172,7 @@ def main():
                 'sync=false max-buffers=1 drop=true')
             cameras.append(cam)
             cam.get_by_name("cap").connect("new-sample", capture, i)
+        matcher.start()
         for p in senders + cameras:
             if p.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
                 raise RuntimeError("Camera or RTP pipeline failed to start")
@@ -168,9 +186,14 @@ def main():
                     raise RuntimeError(str(msg.parse_error()) if msg.type == Gst.MessageType.ERROR else "EOS")
             now = time.monotonic()
             period = now - clock
-            with lock:
-                current, seen = counts.copy(), latest.copy()
-                images = snapshots.copy()
+            captured, seen, images = [], [], []
+            for i, channel_lock in enumerate(queue_locks):
+                with channel_lock:
+                    captured.append(counts[i])
+                    seen.append(latest[i])
+                    images.append(snapshots[i])
+            with available:
+                current = captured + counts[2:]
             age = [(now-v/1e9 if v else now-started/1e9) for v in seen]
             if max(age) > 8:
                 raise RuntimeError("Camera frames stalled")
@@ -208,6 +231,10 @@ def main():
         if failures:
             raise RuntimeError(failures[0])
     finally:
+        stop.set()
+        ready.set()
+        if matcher.ident is not None:
+            matcher.join()
         for p in cameras + senders:
             p.set_state(Gst.State.NULL)
         sock.close()
