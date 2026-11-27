@@ -11,6 +11,7 @@ import shlex
 import struct
 import threading
 import time
+from urllib.parse import parse_qs, urlsplit
 
 
 SSH = ("ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
@@ -20,6 +21,9 @@ SSH = ("ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
 class Monitor:
     def __init__(self):
         self.lock = threading.Lock()
+        self.pair_ready = threading.Condition(self.lock)
+        self.sequence = 0
+        self.decoded_total = [0, 0]
         self.telemetry = {}
         self.status_time = 0
         self.pipeline_errors = [0, 0]
@@ -32,6 +36,7 @@ class Monitor:
         self.frames = [b"", b""]
         self.decoded = [deque(maxlen=300), deque(maxlen=300)]
         self.waiting = [OrderedDict(), OrderedDict()]
+        self.latest_pair = None
         self.complete = deque(maxlen=300)
         self.gaps = deque(maxlen=300)
 
@@ -40,9 +45,13 @@ class Monitor:
         with self.lock:
             self.frames[channel] = jpeg
             self.decoded[channel].append(now)
+            self.decoded_total[channel] += 1
             other = self.waiting[1-channel]
             if key in other:
-                del other[key]
+                counterpart = other.pop(key)
+                self.latest_pair = (counterpart, jpeg) if channel else (jpeg, counterpart)
+                self.sequence += 1
+                self.pair_ready.notify_all()
                 if self.complete:
                     gap = now-self.complete[-1]
                     self.gaps.append((now, gap))
@@ -52,7 +61,7 @@ class Monitor:
                 self.complete.append(now)
             else:
                 pending = self.waiting[channel]
-                pending[key] = now
+                pending[key] = jpeg
                 while len(pending) > 120:
                     pending.popitem(last=False)
 
@@ -109,7 +118,7 @@ while True:
                         age_ms=[age(s) for s in self.decoded],
                         pairs_hz=sum(now-t < 2 for t in self.complete)/2,
                         pair_age_ms=age(self.complete), errors=self.pipeline_errors.copy(),
-                        total_pairs=self.pair_total, stalls=self.stalls, max_gap_ms=round(self.max_gap*1000),
+                        decoded_total=self.decoded_total.copy(), total_pairs=self.pair_total, stalls=self.stalls, max_gap_ms=round(self.max_gap*1000),
                         gap_ms=round(1000*max((v for t,v in self.gaps if now-t<10), default=0)))
 
 
@@ -201,9 +210,29 @@ def main():
         def log_message(self, *args):
             pass
         def do_GET(self):
-            route = self.path.split("?")[0]
+            url = urlsplit(self.path)
+            route = url.path
             if route == "/":
                 body, mime = html, "text/html; charset=utf-8"
+            elif route == "/pair":
+                try:
+                    after = int(parse_qs(url.query).get("after", ["0"])[0])
+                except ValueError:
+                    self.send_error(400)
+                    return
+                with monitor.pair_ready:
+                    ready = monitor.pair_ready.wait_for(
+                        lambda: monitor.latest_pair and monitor.sequence != after, timeout=2)
+                    if ready:
+                        seq = monitor.sequence
+                        left, right = monitor.latest_pair
+                if not ready:
+                    self.send_response(204)
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    return
+                body = struct.pack("!I", len(left)) + left + right
+                mime = "application/octet-stream"
             elif route == "/status":
                 body, mime = json.dumps(dict(monitor.status(), ssh_target=args.ssh)).encode(), "application/json"
             elif route in ("/A.jpg", "/B.jpg", "/preview-A.jpg", "/preview-B.jpg"):
@@ -216,6 +245,8 @@ def main():
             else:
                 self.send_error(404); return
             self.send_response(200)
+            if route == "/pair":
+                self.send_header("X-Pair-Sequence", str(seq))
             self.send_header("Content-Type", mime)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
