@@ -2,6 +2,7 @@ param(
     [string]$Pi = "richard1of2@100.101.6.119",
     [string]$Python = "python",
     [string]$RollWeights,
+    [string]$MotionCalibration,
     [string]$StereoCalibration,
     [ValidateSet("A","B")][string]$CalibrationLeft,
     [string]$CropLog
@@ -14,6 +15,7 @@ if (!$RollWeights) {
     if (Test-Path $model) { $RollWeights = $model }
 }
 $options = @("--ssh", $Pi)
+if ($MotionCalibration) { $options += @("--motion-calibration", (Resolve-Path $MotionCalibration).Path) }
 if ($RollWeights) { $options += @("--roll-weights", (Resolve-Path $RollWeights).Path) }
 if ($StereoCalibration -or $CalibrationLeft -or $CropLog) {
     if (!$StereoCalibration -or !$CalibrationLeft -or !$CropLog) { throw "Specify StereoCalibration, CalibrationLeft and CropLog together." }

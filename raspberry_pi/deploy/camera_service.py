@@ -36,6 +36,7 @@ def main():
         raise ValueError("Invalid camera settings")
     revision = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], text=True).strip()
     session = str(uuid.uuid4())
+    boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
     started = time.monotonic_ns()
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
@@ -55,18 +56,22 @@ def main():
             self.connection.settimeout(12)
             previous = -1
             try:
-                while (command := self.rfile.read(1)) in (b"N", b"F"):
+                while (command := self.rfile.read(1)) in (b"N", b"F", b"M"):
                     def has_frame():
                         item = newest[0]
-                        return item and item[0] != previous and (command == b"F" or (item[1] and item[2]))
+                        return item and item[0] != previous and (command != b"N" or (item[1] and item[2]))
 
                     with available:
                         item = newest[0] if available.wait_for(has_frame, timeout=1) else None
                     if not item or item[0] == previous:
                         self.wfile.write(struct.pack("!QII", 0, 0, 0))
+                        if command == b"M":
+                            self.wfile.write(bytes(16))
                         continue
-                    previous, a, b = item
+                    previous, a, b, stamps = item
                     self.wfile.write(struct.pack("!QII", previous, len(a), len(b)))
+                    if command == b"M":
+                        self.wfile.write(struct.pack("!QQ", *stamps))
                     self.wfile.write(a)
                     self.wfile.write(b)
             except (OSError, TimeoutError):
@@ -149,6 +154,7 @@ def main():
                                 continue
                             frames = [q.popleft()[1] for q in fifo]
                             elapsed = max(ta, tb) - started
+                            stamps = (ta, tb)
                             paired = True
                         else:
                             i = 0 if fifo[0] else 1
@@ -159,6 +165,7 @@ def main():
                             frames = [None, None]
                             frames[i] = frame
                             elapsed = stamp - started
+                            stamps = (0, stamp) if i else (stamp, 0)
                             paired = False
                     if paired:
                         with available:
@@ -168,7 +175,7 @@ def main():
                     if slot <= last_slot:
                         continue
                     last_slot = slot
-                    item = (elapsed, *(frame.extract_dup(0, frame.get_size()) if frame is not None else b"" for frame in frames))
+                    item = (elapsed, *(frame.extract_dup(0, frame.get_size()) if frame is not None else b"" for frame in frames), stamps)
                     with available:
                         newest[0] = item
                         counts[3] += int(paired)
@@ -205,7 +212,7 @@ def main():
             mbps = None
             if tx is not None and prev_bytes is not None and tx >= prev_bytes:
                 mbps = round((tx-prev_bytes)*8/period/1e6, 2)
-            packet = dict(session=session, version=revision, quality=quality, transport="ssh",
+            packet = dict(session=session, version=revision, quality=quality, transport="ssh", motion_timestamps=True, boot_id=boot_id,
                           offset_ms=offset//1000000, skew_ms=tolerance//1000000,
                           rates=[round((v-w)/period,2) for v,w in zip(current,prev)],
                           capture_age_ms=[round(x*1000) for x in age],

@@ -32,6 +32,7 @@ class Monitor:
         self.sequence = 0
         self.decoded_total = [0, 0]
         self.crop_recorder = None
+        self.motion = None
         self.roll = DisplayRoll(roll_weights)
         self.connections = set()
         self.telemetry = {}
@@ -104,6 +105,20 @@ class Monitor:
             self.connections.clear()
             self.status_time = 0
 
+    def motor_log_loop(self, login):
+        # Follow new MCU acknowledgements only. Log timestamps and frame timestamps are both on Pi.
+        while True:
+            try:
+                with self.ssh_process([login, "tail -n 0 -F --sleep-interval=.05 ~/.local/state/catapillar/motor.jsonl"]) as proc:
+                    for line in proc.stdout:
+                        try:
+                            self.motion.command(json.loads(line))
+                        except (KeyError, ValueError, TypeError, OverflowError):
+                            continue
+            except OSError:
+                pass
+            time.sleep(1)
+
     def telemetry_loop(self, login):
         # mtime changes only on publication. A stalled service cannot replay its last heartbeat.
         remote = """import os,time,pathlib,json,subprocess
@@ -151,7 +166,8 @@ while True:
         with self.lock:
             def age(series):
                 return round((now-series[-1])*1000) if series else None
-            return dict(roll_object_detector=self.roll.semantic_state, display_inverted=self.roll.inverted, pi=self.telemetry, heartbeat_ms=round((now-self.status_time)*1000)
+            return dict(motion=self.motion.status() if self.motion else None,
+                        roll_object_detector=self.roll.semantic_state, display_inverted=self.roll.inverted, pi=self.telemetry, heartbeat_ms=round((now-self.status_time)*1000)
                         if self.status_time else None,
                         fps=[sum(now-t < 2 for t in s)/2 for s in self.decoded],
                         age_ms=[age(s) for s in self.decoded],
@@ -166,16 +182,20 @@ def stream_ssh_pairs(proc, monitor):
     import numpy as np
 
     pending = queue.Queue(maxsize=4)
+    timed = monitor.motion is not None and monitor.telemetry.get("motion_timestamps")
+    if monitor.motion:
+        monitor.motion.reset()
 
     def decode():
         while True:
             item = pending.get()
             if item is None:
                 return
-            key, images = item
+            key, images, stamps = item
             if monitor.crop_recorder:
                 monitor.crop_recorder.submit(key, images, time.monotonic(), monitor.telemetry.get("session"))
             valid = []
+            observations = []
             for channel, jpeg in enumerate(images):
                 if not jpeg:
                     continue
@@ -187,14 +207,18 @@ def stream_ssh_pairs(proc, monitor):
                     with monitor.lock:
                         monitor.pipeline_errors[channel] += 1
                 else:
+                    if stamps and stamps[channel]:
+                        observations.append((channel, stamps[channel]*1e-9, frame))
                     if not valid:
                         monitor.roll.submit(channel, frame, time.monotonic())
                     valid.append((channel, jpeg))
+            if observations:
+                monitor.motion.submit(observations, monitor.telemetry.get("boot_id"))
             for channel, jpeg in valid:
                 monitor.frame(channel, key if len(valid) == 2 else None, jpeg)
 
     def request():
-        proc.stdin.write(b"F")
+        proc.stdin.write(b"M" if timed else b"F")
         proc.stdin.flush()
 
     worker = threading.Thread(target=decode, name="stereo-jpeg-decode", daemon=True)
@@ -206,6 +230,14 @@ def stream_ssh_pairs(proc, monitor):
             if len(header) != 16:
                 break
             key, left_size, right_size = struct.unpack("!QII", header)
+            stamps = None
+            if timed:
+                data = proc.stdout.read(16)
+                if len(data) != 16:
+                    break
+                stamps = struct.unpack("!QQ", data)
+            elif monitor.motion and monitor.telemetry.get("motion_timestamps"):
+                break  # Reopen with timestamp metadata after discovery.
             if not left_size and not right_size:
                 request()
                 continue
@@ -221,7 +253,7 @@ def stream_ssh_pairs(proc, monitor):
                 request()
             finally:
                 # Preserve the fully received pair even if the next request fails.
-                pending.put((key, images))
+                pending.put((key, images, stamps))
     finally:
         pending.put(None)
         worker.join()
@@ -244,11 +276,17 @@ def main():
     parser.add_argument("--roll-weights", type=Path, help="Local YOLO detection weights for background estimation")
     parser.add_argument("--stereo-calibration", type=Path)
     parser.add_argument("--crop-log", type=Path)
+    parser.add_argument("--motion-calibration", type=Path, help="Per-camera floor calibration and optional measured motor model")
     parser.add_argument("--calibration-left", choices=("A", "B"))
     args = parser.parse_args()
     if args.roll_weights and not args.roll_weights.is_file():
         parser.error("Roll detector weights file not found")
     monitor = Monitor(args.roll_weights)
+    if args.motion_calibration:
+        from laptop.motion_fusion import MotionFusion
+        monitor.motion = MotionFusion(args.motion_calibration)
+        threading.Thread(target=monitor.motion.run, name="motion-kalman", daemon=True).start()
+        threading.Thread(target=monitor.motor_log_loop, args=(args.ssh,), name="motor-history", daemon=True).start()
     if any((args.stereo_calibration, args.crop_log, args.calibration_left)):
         if not all((args.stereo_calibration, args.crop_log, args.calibration_left)):
             parser.error("Specify stereo calibration, its reference channel, and a new crop log path together")

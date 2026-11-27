@@ -94,6 +94,12 @@ async function poll(){
   el('gap').textContent=s.pair_age_ms===null?'—':Math.max(s.gap_ms,s.pair_age_ms)+' ms';
   el('network').textContent='Tailscale SSH '+fmt(s.ssh_target)+' · Pi Tailscale 총 송신 '+fmt(live?p.tailnet_mbps:null)+' Mbps\n서비스 '+fmt(p.service?.SubState)+' · 재시작 '+fmt(p.service?.NRestarts)+'회 · 버전 '+fmt(p.version)+' · 상태 수신 '+fmt(s.heartbeat_ms)+' ms 전 · 송신 큐 투입 '+fmt(live?p.rates[3]:null)+' 쌍/초';
   el('sensors').textContent='Pi CPU '+fmt(live?p.cpu_temp_c:null)+' °C · IMU 미연결 · 엔코더 미연결\n미리보기 시차 한도 '+fmt(p.skew_ms)+' ms · A 오프셋 '+fmt(p.offset_ms)+' ms · JPEG 품질 '+fmt(p.quality)+'\n생성된 쌍 중 원래 촬영 시차 10 ms 이내 '+fmt(live?p.rates[4]:null)+' 쌍/초';
+  if(s.motion){
+   const m=s.motion;
+   const gains=Object.entries(m.camera_gain||{}).map(([c,k])=>c+' '+k.map(v=>v.toFixed(2)).join('/')).join(' · ');
+   const ranges=Object.entries(m.range_m||{}).map(([c,r])=>c+' '+(r==null?'—':r.toFixed(2)+' m')).join(' · ');
+   el('sensors').textContent+='\n평면 운동 '+(m.velocity?m.velocity[0].toFixed(2)+' m/s · '+m.velocity[1].toFixed(2)+' rad/s':'관측 대기')+' · 모터 예측 '+(m.motor_used?'사용':'대기')+'\n카메라 칼만 이득(속도/회전율) '+(gains||'—')+' · 배경 특징점 추정 거리 중앙값 '+(ranges||'—');
+  }
  } catch(e){el('link').textContent='로컬 모니터 연결 끊김';el('link').className='warn'}
  setTimeout(poll,450);
 }

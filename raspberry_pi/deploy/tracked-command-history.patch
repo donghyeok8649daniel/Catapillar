@@ -1,0 +1,69 @@
+--- a/pi_bridge.py
++++ b/pi_bridge.py
+@@ -11,6 +11,7 @@
+ from PySide6.QtWebSockets import QWebSocketServer
+ from telemetry import MockSource
+ from network import decode_status
++from motor_history import MotorHistory
+ 
+ 
+ def validate_tracked_command(data):
+@@ -97,6 +98,7 @@
+         self.pending_node_acks = {}
+         self.node_control_client = None
+         self.node_sequence = 0
++        self.motor_history = MotorHistory() if allow_actuators else None
+         if not self.server.listen(QHostAddress(host), port):
+             raise RuntimeError(self.server.errorString())
+         self.server.newConnection.connect(self.accept)
+@@ -210,6 +212,7 @@
+             node_sequence, command['sample_age_ms'], command['processed_outputs'],
+             command['actuators'],
+         )
++        sent_ns = time.monotonic_ns()
+         written = self.serial.write(payload)
+         if written != len(payload):
+             self.send_tracked_ack(
+@@ -217,7 +220,7 @@
+             )
+             return
+         self.pending_node_acks[node_sequence] = (
+-            client, sequence, time.monotonic() + 0.5
++            client, sequence, time.monotonic() + 0.5, sent_ns, tuple(command['processed_outputs'])
+         )
+ 
+     @staticmethod
+@@ -250,7 +253,9 @@
+         pending = self.pending_node_acks.pop(message['sequence'], None)
+         if pending is None:
+             return
+-        client, client_sequence, _ = pending
++        client, client_sequence, _, sent_ns, outputs = pending
++        if message['accepted']:
++            self.motor_history.accepted(message['sequence'], sent_ns, outputs)
+         self.send_tracked_ack(
+             client, client_sequence, message['accepted'], message['accepted'],
+             None if message['accepted'] else 'NodeMCU rejected the actuator command',
+@@ -259,7 +264,7 @@
+     def fail_pending_node_commands(self, reason):
+         pending = self.pending_node_acks
+         self.pending_node_acks = {}
+-        for client, sequence, _ in pending.values():
++        for client, sequence, *_ in pending.values():
+             self.send_tracked_ack(client, sequence, False, False, reason)
+ 
+     def broadcast(self, payload):
+@@ -274,11 +279,11 @@
+         if self.mode == 'tracked':
+             now = time.monotonic()
+             expired = [
+-                node_sequence for node_sequence, (_, _, deadline)
++                node_sequence for node_sequence, (_, _, deadline, *unused)
+                 in self.pending_node_acks.items() if now >= deadline
+             ]
+             for node_sequence in expired:
+-                client, sequence, _ = self.pending_node_acks.pop(node_sequence)
++                client, sequence, *_ = self.pending_node_acks.pop(node_sequence)
+                 self.send_tracked_ack(
+                     client, sequence, False, False, 'NodeMCU acknowledgement timed out'
+                 )
