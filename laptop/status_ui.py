@@ -1,19 +1,20 @@
-"""Windows localhost dashboard for Catapillar RTP/JPEG and Pi telemetry."""
+"""Windows localhost dashboard for Catapillar stereo video and Pi telemetry over Tailscale SSH."""
 import argparse
 import base64
 from collections import OrderedDict, deque
-import ctypes as C
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
-import os
 import queue
 from pathlib import Path
-import shutil
 import subprocess
 import shlex
 import struct
 import threading
 import time
+
+
+SSH = ("ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+       "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=3", "-o", "ServerAliveCountMax=2")
 
 
 class Monitor:
@@ -79,9 +80,7 @@ while True:
 """
         while True:
             try:
-                with subprocess.Popen(["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
-                                       "-o", "ConnectTimeout=4", "-o", "ServerAliveInterval=3",
-                                       "-o", "ServerAliveCountMax=2", login,
+                with subprocess.Popen([*SSH, login,
                                        "python3 -u -c "+shlex.quote(remote)], stdout=subprocess.PIPE,
                                       stderr=subprocess.DEVNULL) as proc:
                     for line in proc.stdout:
@@ -112,78 +111,6 @@ while True:
                         pair_age_ms=age(self.complete), errors=self.pipeline_errors.copy(),
                         total_pairs=self.pair_total, stalls=self.stalls, max_gap_ms=round(self.max_gap*1000),
                         gap_ms=round(1000*max((v for t,v in self.gaps if now-t<10), default=0)))
-
-
-class Receiver:
-    """Observe RTP frame boundaries and copy only small decoded preview JPEGs."""
-    def __init__(self, monitor, address):
-        exe = shutil.which("gst-launch-1.0.exe")
-        if not exe:
-            raise RuntimeError("Add the GStreamer bin directory to PATH")
-        folder = Path(exe).parent
-        self.dll_dir = os.add_dll_directory(str(folder))
-        self.gst = C.CDLL(str(next(folder.glob("*gstreamer-1.0-0.dll"))))
-        ptr = C.c_void_p
-        def bind(name, result, *args):
-            f = getattr(self.gst, name)
-            f.argtypes, f.restype = args, result
-            return f
-        bind("gst_init", None, ptr, ptr)(None, None)
-        parse = bind("gst_parse_launch", ptr, C.c_char_p, ptr)
-        element = bind("gst_bin_get_by_name", ptr, ptr, C.c_char_p)
-        pad = bind("gst_element_get_static_pad", ptr, ptr, C.c_char_p)
-        callback = C.CFUNCTYPE(C.c_int, ptr, ptr, ptr)
-        probe = bind("gst_pad_add_probe", C.c_ulong, ptr, C.c_int, callback, ptr, ptr)
-        buffer = bind("gst_pad_probe_info_get_buffer", ptr, ptr)
-        extract = bind("gst_buffer_extract", C.c_size_t, ptr, C.c_size_t, ptr, C.c_size_t)
-        size = bind("gst_buffer_get_size", C.c_size_t, ptr)
-        self.set_state = bind("gst_element_set_state", C.c_int, ptr, C.c_int)
-        self.refs, self.pipelines = [], []
-
-        def hooks(i):
-            key, sequence, valid, complete = None, 0, False, False
-            header = C.create_string_buffer(20)
-            def packet(_, info, user):
-                nonlocal key, sequence, valid, complete
-                if extract(buffer(info), 0, header, 20) != 20:
-                    valid = complete = False
-                    return 1
-                h = header.raw
-                stamp = int.from_bytes(h[4:8], "big")
-                seq = int.from_bytes(h[2:4], "big")
-                # Fixed-header RTP/JPEG emitted by this sender.
-                valid = ((h[0] == 128 and h[13:16] == bytes(3)) if key != stamp
-                         else valid and seq == (sequence+1) % 65536)
-                complete = valid and bool(h[1] & 128)
-                if h[1] & 128 and not valid:
-                    with monitor.lock:
-                        monitor.pipeline_errors[i] += 1
-                key, sequence = stamp, seq
-                return 1
-            def preview(_, info, user):
-                if complete:
-                    b = buffer(info)
-                    out = C.create_string_buffer(size(b))
-                    extract(b, 0, out, len(out))
-                    monitor.frame(i, key, out.raw)
-                return 1
-            return callback(packet), callback(preview)
-
-        for i in range(2):
-            description = (f'udpsrc name=input address={address} port={5000+2*i} reuse=false '
-                           'caps="application/x-rtp,media=video,encoding-name=JPEG,payload=26,clock-rate=90000" '
-                           '! rtpjpegdepay ! jpegdec ! videoscale ! video/x-raw,width=480,height=270 '
-                           '! jpegenc name=preview quality=65 ! fakesink sync=false')
-            p = parse(description.encode(), None)
-            if not p:
-                raise RuntimeError("GStreamer pipeline unavailable")
-            self.pipelines.append(p)
-            for name, func in zip((b"input", b"preview"), hooks(i)):
-                self.refs.append(func)
-                if not probe(pad(element(p,name), b"src"), 16, func, None, None):
-                    raise RuntimeError("GStreamer frame monitor unavailable")
-            if not self.set_state(p, 4):
-                raise RuntimeError(f"Cannot receive UDP port {5000+2*i}")
 
 
 def stream_ssh_pairs(proc, monitor):
@@ -244,20 +171,12 @@ def stream_ssh_pairs(proc, monitor):
 
 
 def receive_ssh_pairs(monitor, login):
-    # A single outstanding request bounds backlog on congested hotspots.
-    # Discover wlan0 through mDNS SSH, then force the media connection to its Wi-Fi address.
-    options = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
-               "-o", "ConnectTimeout=4", "-o", "ServerAliveInterval=3", "-o", "ServerAliveCountMax=2"]
-    user, host = login.rsplit("@", 1)
     while True:
         proc = None
         try:
-            addresses = subprocess.check_output(options+[login, "ip -j -4 addr show wlan0"],
-                                                timeout=8, stderr=subprocess.DEVNULL)
-            peer = json.loads(addresses)[0]["addr_info"][0]["local"]
-            proc = subprocess.Popen(options+["-o", "HostKeyAlias="+host, "-W", "127.0.0.1:18766",
-                                             user+"@"+peer], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                    stderr=subprocess.DEVNULL)
+            proc = subprocess.Popen(
+                [*SSH, "-W", "127.0.0.1:18766", login],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
             stream_ssh_pairs(proc, monitor)
         except (OSError, ValueError, IndexError, KeyError, subprocess.SubprocessError):
             pass
@@ -270,18 +189,12 @@ def receive_ssh_pairs(monitor, login):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bind", required=True, help="Laptop Wi-Fi IPv4")
     parser.add_argument("--ssh", required=True, help="Pi SSH login and hostname")
-    parser.add_argument("--transport", choices=("ssh","rtp"), default="ssh")
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()
     monitor = Monitor()
     threading.Thread(target=monitor.telemetry_loop, args=(args.ssh,), daemon=True).start()
-    receiver = None
-    if args.transport == "rtp":
-        receiver = Receiver(monitor, args.bind)
-    else:
-        threading.Thread(target=receive_ssh_pairs,args=(monitor,args.ssh),daemon=True).start()
+    threading.Thread(target=receive_ssh_pairs, args=(monitor, args.ssh), daemon=True).start()
     html = Path(__file__).with_name("status_ui.html").read_bytes()
 
     class Handler(BaseHTTPRequestHandler):
@@ -292,7 +205,7 @@ def main():
             if route == "/":
                 body, mime = html, "text/html; charset=utf-8"
             elif route == "/status":
-                body, mime = json.dumps(monitor.status()).encode(), "application/json"
+                body, mime = json.dumps(dict(monitor.status(), ssh_target=args.ssh)).encode(), "application/json"
             elif route in ("/A.jpg", "/B.jpg", "/preview-A.jpg", "/preview-B.jpg"):
                 with monitor.lock:
                     source = monitor.previews if route.startswith("/preview-") else monitor.frames
@@ -308,12 +221,9 @@ def main():
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(body)
-    try:
-        ThreadingHTTPServer(("127.0.0.1", args.port), Handler).serve_forever()
-    finally:
-        if receiver:
-            for p in receiver.pipelines:
-                receiver.set_state(p, 1)
+    with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
+        server.serve_forever()
+
 
 
 if __name__ == "__main__":
