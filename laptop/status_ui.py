@@ -1,6 +1,7 @@
 """Windows localhost dashboard for Catapillar stereo video and Pi telemetry over Tailscale SSH."""
 import argparse
 import base64
+from contextlib import contextmanager
 from collections import OrderedDict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -24,6 +25,7 @@ class Monitor:
         self.pair_ready = threading.Condition(self.lock)
         self.sequence = 0
         self.decoded_total = [0, 0]
+        self.connections = set()
         self.telemetry = {}
         self.status_time = 0
         self.pipeline_errors = [0, 0]
@@ -73,6 +75,27 @@ class Monitor:
                 while len(pending) > 120:
                     pending.popitem(last=False)
 
+    @contextmanager
+    def ssh_process(self, args, **options):
+        with self.lock:
+            proc = subprocess.Popen([*SSH, *args], stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, **options)
+            self.connections.add(proc)
+        try:
+            yield proc
+        finally:
+            with self.lock:
+                self.connections.discard(proc)
+            proc.kill()
+            proc.communicate()
+
+    def reconnect(self):
+        with self.lock:
+            for proc in self.connections:
+                proc.kill()
+            self.connections.clear()
+            self.status_time = 0
+
     def telemetry_loop(self, login):
         # mtime changes only on publication. A stalled service cannot replay its last heartbeat.
         remote = """import os,time,pathlib,json,subprocess
@@ -97,13 +120,13 @@ while True:
 """
         while True:
             try:
-                with subprocess.Popen([*SSH, login,
-                                       "python3 -u -c "+shlex.quote(remote)], stdout=subprocess.PIPE,
-                                      stderr=subprocess.DEVNULL) as proc:
+                with self.ssh_process([login, "python3 -u -c "+shlex.quote(remote)]) as proc:
                     for line in proc.stdout:
                         packet = json.loads(line)
                         images = [base64.b64decode(s) if s else None for s in packet.pop("previews")]
                         with self.lock:
+                            if proc not in self.connections:
+                                break
                             if self.telemetry.get("session") != packet["session"]:
                                 self.reset()
                                 self.pipeline_errors = [0, 0]
@@ -194,18 +217,11 @@ def stream_ssh_pairs(proc, monitor):
 
 def receive_ssh_pairs(monitor, login):
     while True:
-        proc = None
         try:
-            proc = subprocess.Popen(
-                [*SSH, "-W", "127.0.0.1:18766", login],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-            stream_ssh_pairs(proc, monitor)
+            with monitor.ssh_process(["-W", "127.0.0.1:18766", login], stdin=subprocess.PIPE) as proc:
+                stream_ssh_pairs(proc, monitor)
         except (OSError, ValueError, IndexError, KeyError, subprocess.SubprocessError):
             pass
-        finally:
-            if proc:
-                proc.kill()
-                proc.communicate()
         time.sleep(1)
 
 
@@ -222,6 +238,18 @@ def main():
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
+        def do_POST(self):
+            if self.path != "/reconnect":
+                self.send_error(404)
+                return
+            if (self.headers.get("X-Dashboard-Action") != "reconnect" or
+                    self.headers.get("Host") not in (f"127.0.0.1:{args.port}", f"localhost:{args.port}")):
+                self.send_error(403)
+                return
+            monitor.reconnect()
+            self.send_response(204)
+            self.end_headers()
+
         def do_GET(self):
             url = urlsplit(self.path)
             route = url.path
