@@ -26,12 +26,13 @@ SSH = ("ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
 
 
 class Monitor:
-    def __init__(self):
+    def __init__(self, roll_weights=None):
         self.lock = threading.Lock()
         self.pair_ready = threading.Condition(self.lock)
         self.sequence = 0
         self.decoded_total = [0, 0]
-        self.roll = DisplayRoll()
+        self.crop_recorder = None
+        self.roll = DisplayRoll(roll_weights)
         self.connections = set()
         self.telemetry = {}
         self.status_time = 0
@@ -150,7 +151,7 @@ while True:
         with self.lock:
             def age(series):
                 return round((now-series[-1])*1000) if series else None
-            return dict(display_inverted=self.roll.inverted, pi=self.telemetry, heartbeat_ms=round((now-self.status_time)*1000)
+            return dict(roll_object_detector=self.roll.semantic_state, display_inverted=self.roll.inverted, pi=self.telemetry, heartbeat_ms=round((now-self.status_time)*1000)
                         if self.status_time else None,
                         fps=[sum(now-t < 2 for t in s)/2 for s in self.decoded],
                         age_ms=[age(s) for s in self.decoded],
@@ -172,6 +173,8 @@ def stream_ssh_pairs(proc, monitor):
             if item is None:
                 return
             key, images = item
+            if monitor.crop_recorder:
+                monitor.crop_recorder.submit(key, images, time.monotonic(), monitor.telemetry.get("session"))
             valid = []
             for channel, jpeg in enumerate(images):
                 if not jpeg:
@@ -238,8 +241,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ssh", required=True, help="Pi SSH login and hostname")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--roll-weights", type=Path, help="Local YOLO detection weights for background estimation")
+    parser.add_argument("--stereo-calibration", type=Path)
+    parser.add_argument("--crop-log", type=Path)
+    parser.add_argument("--calibration-left", choices=("A", "B"))
     args = parser.parse_args()
-    monitor = Monitor()
+    if args.roll_weights and not args.roll_weights.is_file():
+        parser.error("Roll detector weights file not found")
+    monitor = Monitor(args.roll_weights)
+    if any((args.stereo_calibration, args.crop_log, args.calibration_left)):
+        if not all((args.stereo_calibration, args.crop_log, args.calibration_left)):
+            parser.error("Specify stereo calibration, its reference channel, and a new crop log path together")
+        from laptop.crop_recorder import CropRecorder
+        monitor.crop_recorder = CropRecorder(args.stereo_calibration, args.crop_log, args.calibration_left)
     threading.Thread(target=monitor.roll.run, name="display-roll", daemon=True).start()
     threading.Thread(target=monitor.telemetry_loop, args=(args.ssh,), daemon=True).start()
     threading.Thread(target=receive_ssh_pairs, args=(monitor, args.ssh), daemon=True).start()

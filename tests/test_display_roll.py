@@ -30,3 +30,30 @@ class DisplayRollTests(unittest.TestCase):
         roll.observe(1, view(130), now+2)
         roll.observe(1, np.zeros_like(scene), now+2.1)
         self.assertEqual(roll.angle, saved)
+
+    def test_rotating_foreground_on_static_background(self):
+        rng = np.random.default_rng(12)
+        background = rng.integers(0, 256, (180, 320, 3), dtype=np.uint8)
+        patch = background[45:135, 80:240].copy()
+        roll = DisplayRoll()
+        before = roll.coefficients.copy()
+        for t in range(40):
+            frame = background.copy()
+            frame[45:135, 80:240] = cv2.warpAffine(
+                patch, cv2.getRotationMatrix2D((80, 45), 4*t, 1), (160, 90))
+            roll.observe(0, frame, t/15)
+        self.assertLess(abs(roll.angle), 2)
+        self.assertFalse(roll.inverted)
+        self.assertFalse(np.array_equal(before, roll.coefficients))
+
+    def test_tracks_background_despite_stationary_foreground(self):
+        rng = np.random.default_rng(39)
+        scene = rng.integers(0, 256, (180, 320, 3), dtype=np.uint8)
+        roll = DisplayRoll()
+        for step in range(37):
+            frame = cv2.warpAffine(scene, cv2.getRotationMatrix2D((160, 90), 5*step, 1),
+                                   (320, 180), borderMode=cv2.BORDER_REFLECT)
+            frame[65:115, 85:235] = scene[65:115, 85:235]
+            roll.observe(0, frame, step/15)
+        self.assertTrue(roll.inverted)
+        self.assertLess(abs(abs(roll.angle)-180), 8)

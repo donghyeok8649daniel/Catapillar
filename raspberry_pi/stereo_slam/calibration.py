@@ -78,7 +78,7 @@ class Calibration:
     def rectify_parameters(self):
         import cv2
         r1, r2, p1, p2, q, _, _ = cv2.stereoRectify(self.k[0], self.dist[0], self.k[1], self.dist[1], self.size,
-            self.r21, self.t21, flags=cv2.CALIB_ZERO_DISPARITY, alpha=0)
+            self.r21, self.t21.reshape(3, 1), flags=cv2.CALIB_ZERO_DISPARITY, alpha=0)
         if p2[0, 3] >= 0 or abs(p2[1, 3]) > 1e-6:
             raise ValueError("Expected horizontal left-to-right rig with positive disparity; check camera order")
         return r1, r2, p1, p2, q
@@ -175,7 +175,7 @@ def imu_static(dataset, output):
         raise ValueError("Invalid IMU timestamps/values")
     gyro, accel = values[:, 1:4], values[:, 4:7]
     if values[-1, 0]-values[0, 0] < 5 or np.max(gyro.std(axis=0)) > .02 or np.max(accel.std(axis=0)) > .2 or not 9.3 < np.linalg.norm(accel.mean(axis=0)) < 10.3:
-        raise ValueError("Keep IMU stationary >=5 seconds with gravity magnitude near 9.81 m/s²")
+        raise ValueError("Keep IMU stationary >=5 seconds with gravity magnitude near 9.81 m/s짼")
     report = dict(gyro_bias_rad_s=gyro.mean(axis=0).tolist(), mean_accel_including_gravity_m_s2=accel.mean(axis=0).tolist(),
         gyro_std_rad_s=gyro.std(axis=0).tolist(), accel_std_m_s2=accel.std(axis=0).tolist(),
         median_rate_hz=float(1/np.median(np.diff(values[:, 0]))), samples=len(samples),
