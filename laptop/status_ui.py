@@ -15,6 +15,12 @@ import time
 from urllib.parse import parse_qs, urlsplit
 
 
+if __package__:
+    from .display_roll import DisplayRoll
+else:
+    from display_roll import DisplayRoll
+
+
 SSH = ("ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
        "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=3", "-o", "ServerAliveCountMax=2")
 
@@ -25,6 +31,7 @@ class Monitor:
         self.pair_ready = threading.Condition(self.lock)
         self.sequence = 0
         self.decoded_total = [0, 0]
+        self.roll = DisplayRoll()
         self.connections = set()
         self.telemetry = {}
         self.status_time = 0
@@ -143,7 +150,7 @@ while True:
         with self.lock:
             def age(series):
                 return round((now-series[-1])*1000) if series else None
-            return dict(pi=self.telemetry, heartbeat_ms=round((now-self.status_time)*1000)
+            return dict(display_inverted=self.roll.inverted, pi=self.telemetry, heartbeat_ms=round((now-self.status_time)*1000)
                         if self.status_time else None,
                         fps=[sum(now-t < 2 for t in s)/2 for s in self.decoded],
                         age_ms=[age(s) for s in self.decoded],
@@ -177,6 +184,8 @@ def stream_ssh_pairs(proc, monitor):
                     with monitor.lock:
                         monitor.pipeline_errors[channel] += 1
                 else:
+                    if not valid:
+                        monitor.roll.submit(channel, frame, time.monotonic())
                     valid.append((channel, jpeg))
             for channel, jpeg in valid:
                 monitor.frame(channel, key if len(valid) == 2 else None, jpeg)
@@ -231,6 +240,7 @@ def main():
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()
     monitor = Monitor()
+    threading.Thread(target=monitor.roll.run, name="display-roll", daemon=True).start()
     threading.Thread(target=monitor.telemetry_loop, args=(args.ssh,), daemon=True).start()
     threading.Thread(target=receive_ssh_pairs, args=(monitor, args.ssh), daemon=True).start()
     html = Path(__file__).with_name("status_ui.html").read_bytes()

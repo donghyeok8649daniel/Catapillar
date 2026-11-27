@@ -4,8 +4,9 @@
 <style>
 *{box-sizing:border-box}body{margin:0;background:#0e1820;color:#ebf1f5;font:16px/1.5 "Inter","Malgun Gothic",sans-serif}main{max-width:1140px;margin:auto;padding:28px}header,.bar{display:flex;align-items:center;justify-content:space-between;gap:14px}h1{font-size:26px;margin:0}h2{font-size:17px;margin:0 0 12px}section,article{background:#17252f;border:1px solid #344650;border-radius:10px;padding:18px}section{margin-top:16px}.cams,.stats{display:grid;gap:14px;margin-top:16px}.cams{grid-template-columns:repeat(2,1fr)}.stats{grid-template-columns:repeat(3,1fr)}.stats article{color:#b6c6cf}.stats strong{display:block;font:600 29px/1.6 monospace;color:#e8fbff}.video{aspect-ratio:16/9;background:#091219;display:grid;place-items:center;color:#84969f}.video canvas,.video img{width:100%;display:none}.detail{color:#bccbd3;font-size:14px;margin:8px 0 0;white-space:pre-line}.up{color:#7de3c4}.warn{color:#ffc888}@media(max-width:720px){main{padding:14px}.cams,.stats{grid-template-columns:1fr}}
 .actions{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.actions button{background:#243847;color:#ebf1f5;border:1px solid #567281;border-radius:6px;padding:7px 12px;cursor:pointer}.actions button:disabled{opacity:.65;cursor:wait}
+.cams.inverted .video canvas,.cams.inverted .video img{transform:rotate(180deg)}
 </style>
-<main><header><h1>Catapillar 로봇 상태</h1><div class="actions"><b aria-live="polite" id="link" class="warn">연결 대기</b><button type="button" id="reconnect">Pi 다시 연결</button></div></header>
+<main><header><h1>Catapillar 로봇 상태</h1><div class="actions"><b aria-live="polite" id="link" class="warn">연결 대기</b><label>영상 방향 <select id="orientation" title="자동 모드는 시작할 때의 영상을 정방향으로 봅니다"><option value="auto">자동 · 영상 추정</option><option value="upright">정방향 고정</option><option value="inverted">180° 고정</option></select></label><button type="button" id="reconnect">Pi 다시 연결</button></div></header>
 <div class="cams" id="cams"></div>
 <div class="stats"><article>Pi 생성 쌍/초<strong id="made">—</strong></article><article>노트북 완전 도착 쌍/초<strong id="pairs">—</strong></article><article>완전한 쌍의 최근 최장 간격<strong id="gap">—</strong></article></div>
 <section><h2>네트워크 · 서비스</h2><div class="detail" id="network">상태 패킷 대기</div></section>
@@ -65,9 +66,17 @@ el('reconnect').onclick=async()=>{
  } catch(e){button.textContent='요청 실패 · 다시 시도';}
  setTimeout(()=>{button.disabled=false;button.textContent='Pi 다시 연결';},2000);
 };
+let estimatedInversion=false;
+function updateOrientation(){
+ const mode=el('orientation').value;
+ el('cams').classList.toggle('inverted',mode==='auto'?estimatedInversion:mode==='inverted');
+}
+el('orientation').onchange=updateOrientation;
 async function poll(){
  try {
   const response=await fetch('/status'), s=await response.json(),p=s.pi;
+  estimatedInversion=!!s.display_inverted;
+  updateOrientation();
   const ssh=s.heartbeat_ms!==null && s.heartbeat_ms<3500,live=ssh&&!!p.session;
   el('link').textContent=live?'Pi 연결됨':ssh?'SSH 연결 · 서비스 대기':'Pi 상태 수신 대기';el('link').className=live?'up':'warn';
   for(const [i,r] of ['A','B'].entries()){
