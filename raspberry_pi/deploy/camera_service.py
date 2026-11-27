@@ -47,7 +47,7 @@ def main():
     ready = threading.Event()
     available = threading.Condition()
     newest = [None]
-    cameras = []
+    workers = []
     failures = []
 
     class PairReader(socketserver.StreamRequestHandler):
@@ -55,10 +55,13 @@ def main():
             self.connection.settimeout(12)
             previous = -1
             try:
-                while self.rfile.read(1) == b"N":
-                    with available:
-                        available.wait_for(lambda: newest[0] and newest[0][0] != previous, timeout=1)
+                while (command := self.rfile.read(1)) in (b"N", b"F"):
+                    def has_frame():
                         item = newest[0]
+                        return item and item[0] != previous and (command == b"F" or (item[1] and item[2]))
+
+                    with available:
+                        item = newest[0] if available.wait_for(has_frame, timeout=1) else None
                     if not item or item[0] == previous:
                         self.wfile.write(struct.pack("!QII", 0, 0, 0))
                         continue
@@ -74,13 +77,13 @@ def main():
         daemon_threads = True
 
     server = None
-    def capture(sink, i):
+    def capture(sink, i, cam):
         try:
             sample = sink.emit("pull-sample")
             if sample is None:
                 return Gst.FlowReturn.EOS
             buf = sample.get_buffer()
-            stamp = cameras[i].get_base_time() + buf.pts
+            stamp = cam.get_base_time() + buf.pts
             with queue_locks[i]:
                 counts[i] += 1
                 latest[i] = time.monotonic_ns()
@@ -89,9 +92,46 @@ def main():
             ready.set()
             return Gst.FlowReturn.OK
         except Exception as error:
-            failures.append(str(error))
-            stop.set()
+            print(f"Camera {i} capture error: {error}", flush=True)
             return Gst.FlowReturn.ERROR
+
+    def run_camera(i, device):
+        while not stop.is_set():
+            cam = sink = handler = None
+            try:
+                if not Path(device).exists():
+                    raise FileNotFoundError(device)
+                cam = Gst.parse_launch(
+                    f'v4l2src device="{device}" ! image/jpeg,width=1280,height=720,framerate=30/1 '
+                    f'! jpegdec ! jpegenc quality={quality} ! appsink name=cap emit-signals=true '
+                    'sync=false max-buffers=1 drop=true')
+                sink = cam.get_by_name("cap")
+                handler = sink.connect("new-sample", capture, i, cam)
+                opened = time.monotonic_ns()
+                if cam.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
+                    raise RuntimeError("Camera failed to start")
+                bus = cam.get_bus()
+                while not stop.is_set():
+                    msg = bus.timed_pop_filtered(Gst.SECOND // 4, Gst.MessageType.ERROR | Gst.MessageType.EOS)
+                    if msg:
+                        raise RuntimeError(msg.parse_error() if msg.type == Gst.MessageType.ERROR else "EOS")
+                    with queue_locks[i]:
+                        last = latest[i] or opened
+                    if time.monotonic_ns() - last > 8_000_000_000:
+                        raise RuntimeError("Camera stalled")
+            except Exception as error:
+                print(f"Camera {'AB'[i]} ({device}): {error}", flush=True)
+            finally:
+                if cam is not None:
+                    cam.set_state(Gst.State.NULL)
+                    if sink is not None and handler:
+                        sink.disconnect(handler)
+                with queue_locks[i]:
+                    fifo[i].clear()
+                    latest[i] = 0
+                    snapshots[i] = None
+                ready.set()
+            stop.wait(1)
 
     def match():
         last_slot = -1
@@ -101,26 +141,37 @@ def main():
                 ready.clear()
                 while not stop.is_set():
                     with queue_locks[0], queue_locks[1]:
-                        if not fifo[0] or not fifo[1]:
-                            break
-                        ta, tb = fifo[0][0][0], fifo[1][0][0]
-                        delta = ta + offset - tb
-                        if abs(delta) > tolerance:
-                            fifo[int(delta > 0)].popleft()
-                            continue
-                        pair = [q.popleft()[1] for q in fifo]
-                    with available:
-                        counts[2] += 1
-                        counts[4] += int(abs(ta-tb) <= 10_000_000)
-                    elapsed = max(ta, tb) - started
+                        if fifo[0] and fifo[1]:
+                            ta, tb = fifo[0][0][0], fifo[1][0][0]
+                            delta = ta + offset - tb
+                            if abs(delta) > tolerance:
+                                fifo[int(delta > 0)].popleft()
+                                continue
+                            frames = [q.popleft()[1] for q in fifo]
+                            elapsed = max(ta, tb) - started
+                            paired = True
+                        else:
+                            i = 0 if fifo[0] else 1
+                            if not fifo[i] or time.monotonic_ns() - latest[1-i] < 250_000_000:
+                                break
+                            stamp, frame = fifo[i].pop()
+                            fifo[i].clear()
+                            frames = [None, None]
+                            frames[i] = frame
+                            elapsed = stamp - started
+                            paired = False
+                    if paired:
+                        with available:
+                            counts[2] += 1
+                            counts[4] += int(abs(ta-tb) <= 10_000_000)
                     slot = elapsed * limit // Gst.SECOND
                     if slot <= last_slot:
                         continue
                     last_slot = slot
-                    item = (elapsed, *(frame.extract_dup(0, frame.get_size()) for frame in pair))
+                    item = (elapsed, *(frame.extract_dup(0, frame.get_size()) if frame is not None else b"" for frame in frames))
                     with available:
                         newest[0] = item
-                        counts[3] += 1
+                        counts[3] += int(paired)
                         available.notify_all()
         except Exception as error:
             failures.append(str(error))
@@ -130,28 +181,15 @@ def main():
     try:
         server = LocalServer(("127.0.0.1", 18766), PairReader)
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        for i, key in enumerate(("CAM_A", "CAM_B")):
-            device = os.environ[key]
-            if not Path(device).exists():
-                raise FileNotFoundError(device)
-            cam = Gst.parse_launch(
-                f'v4l2src device="{device}" ! image/jpeg,width=1280,height=720,framerate=30/1 '
-                f'! jpegdec ! jpegenc quality={quality} ! appsink name=cap emit-signals=true '
-                'sync=false max-buffers=1 drop=true')
-            cameras.append(cam)
-            cam.get_by_name("cap").connect("new-sample", capture, i)
         matcher.start()
-        for p in cameras:
-            if p.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
-                raise RuntimeError("Camera pipeline failed to start")
+        for i, key in enumerate(("CAM_A", "CAM_B")):
+            worker = threading.Thread(target=run_camera, args=(i, os.environ[key]), name=key)
+            worker.start()
+            workers.append(worker)
         prev = [0]*5
         clock = time.monotonic()
         prev_bytes = tailnet_tx_bytes()
         while not stop.wait(1):
-            for p in cameras:
-                msg = p.get_bus().pop_filtered(Gst.MessageType.ERROR | Gst.MessageType.EOS)
-                if msg:
-                    raise RuntimeError(str(msg.parse_error()) if msg.type == Gst.MessageType.ERROR else "EOS")
             now = time.monotonic()
             period = now - clock
             captured, seen, images = [], [], []
@@ -163,8 +201,6 @@ def main():
             with available:
                 current = captured + counts[2:]
             age = [(now-v/1e9 if v else now-started/1e9) for v in seen]
-            if max(age) > 8:
-                raise RuntimeError("Camera frames stalled")
             tx = tailnet_tx_bytes()
             mbps = None
             if tx is not None and prev_bytes is not None and tx >= prev_bytes:
@@ -200,8 +236,8 @@ def main():
         ready.set()
         if matcher.ident is not None:
             matcher.join()
-        for p in cameras:
-            p.set_state(Gst.State.NULL)
+        for worker in workers:
+            worker.join()
         if server:
             server.shutdown()
             server.server_close()

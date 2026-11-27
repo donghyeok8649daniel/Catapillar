@@ -36,7 +36,8 @@ class Monitor:
         self.frames = [b"", b""]
         self.decoded = [deque(maxlen=300), deque(maxlen=300)]
         self.waiting = [OrderedDict(), OrderedDict()]
-        self.latest_pair = None
+        self.latest_display = self.latest_pair = None
+        self.pair_sequence = 0
         self.complete = deque(maxlen=300)
         self.gaps = deque(maxlen=300)
 
@@ -46,11 +47,18 @@ class Monitor:
             self.frames[channel] = jpeg
             self.decoded[channel].append(now)
             self.decoded_total[channel] += 1
+            if key is None:
+                self.latest_display = (b"", jpeg) if channel else (jpeg, b"")
+                self.sequence += 1
+                self.pair_ready.notify_all()
+                return
             other = self.waiting[1-channel]
             if key in other:
                 counterpart = other.pop(key)
                 self.latest_pair = (counterpart, jpeg) if channel else (jpeg, counterpart)
+                self.latest_display = self.latest_pair
                 self.sequence += 1
+                self.pair_sequence = self.sequence
                 self.pair_ready.notify_all()
                 if self.complete:
                     gap = now-self.complete[-1]
@@ -134,7 +142,10 @@ def stream_ssh_pairs(proc, monitor):
             if item is None:
                 return
             key, images = item
+            valid = []
             for channel, jpeg in enumerate(images):
+                if not jpeg:
+                    continue
                 try:
                     frame = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_REDUCED_COLOR_2)
                 except cv2.error:
@@ -143,10 +154,12 @@ def stream_ssh_pairs(proc, monitor):
                     with monitor.lock:
                         monitor.pipeline_errors[channel] += 1
                 else:
-                    monitor.frame(channel, key, jpeg)
+                    valid.append((channel, jpeg))
+            for channel, jpeg in valid:
+                monitor.frame(channel, key if len(valid) == 2 else None, jpeg)
 
     def request():
-        proc.stdin.write(b"N")
+        proc.stdin.write(b"F")
         proc.stdin.flush()
 
     worker = threading.Thread(target=decode, name="stereo-jpeg-decode", daemon=True)
@@ -163,7 +176,7 @@ def stream_ssh_pairs(proc, monitor):
                 continue
             images = []
             for size in (left_size, right_size):
-                if not 0 < size <= 4194304:
+                if size > 4194304:
                     raise ValueError("Invalid JPEG length")
                 jpeg = proc.stdout.read(size)
                 if len(jpeg) != size:
@@ -214,18 +227,23 @@ def main():
             route = url.path
             if route == "/":
                 body, mime = html, "text/html; charset=utf-8"
-            elif route == "/pair":
+            elif route in ("/pair", "/display"):
                 try:
                     after = int(parse_qs(url.query).get("after", ["0"])[0])
                 except ValueError:
                     self.send_error(400)
                     return
                 with monitor.pair_ready:
-                    ready = monitor.pair_ready.wait_for(
-                        lambda: monitor.latest_pair and monitor.sequence != after, timeout=2)
-                    if ready:
-                        seq = monitor.sequence
-                        left, right = monitor.latest_pair
+                    if route == "/pair":
+                        ready = monitor.pair_ready.wait_for(
+                            lambda: monitor.latest_pair and monitor.pair_sequence != after, timeout=2)
+                        if ready:
+                            seq, (left, right) = monitor.pair_sequence, monitor.latest_pair
+                    else:
+                        ready = monitor.pair_ready.wait_for(
+                            lambda: monitor.latest_display and monitor.sequence != after, timeout=2)
+                        if ready:
+                            seq, (left, right) = monitor.sequence, monitor.latest_display
                 if not ready:
                     self.send_response(204)
                     self.send_header("Cache-Control", "no-store")
@@ -245,7 +263,7 @@ def main():
             else:
                 self.send_error(404); return
             self.send_response(200)
-            if route == "/pair":
+            if route in ("/pair", "/display"):
                 self.send_header("X-Pair-Sequence", str(seq))
             self.send_header("Content-Type", mime)
             self.send_header("Content-Length", str(len(body)))

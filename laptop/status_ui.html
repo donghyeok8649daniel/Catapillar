@@ -13,8 +13,8 @@
 const el=id=>document.getElementById(id);
 for(const role of ['A','B'])el('cams').insertAdjacentHTML('beforeend','<article><div class="bar"><h2>카메라 '+role+'</h2><b id="state'+role+'"></b></div><div class="video"><span id="wait'+role+'">영상 대기</span><canvas role="img" aria-label="카메라 '+role+'" id="canvas'+role+'"></canvas><img alt="카메라 '+role+'" id="img'+role+'"></div><p class="detail" id="detail'+role+'"></p></article>');
 const fmt=v=>v==null?'—':v;
-const painted=[];
-let shown=0, lastPaint=-Infinity;
+const painted=[[],[]], lastPaint=[-Infinity,-Infinity];
+let stereo=false;
 const roles=['A','B'];
 const canvases=roles.map(r=>el('canvas'+r));
 const contexts=canvases.map(c=>c.getContext('2d', {alpha:false}));
@@ -22,17 +22,18 @@ async function showPairs(){
  let sequence='0';
  while(true){
   try {
-   const response=await fetch('/pair?after='+sequence,{cache:'no-store'});
+   const response=await fetch('/display?after='+sequence,{cache:'no-store'});
    if(response.status===204) continue;
    if(!response.ok) throw Error('pair');
    const next=response.headers.get('X-Pair-Sequence');
    const bytes=await response.arrayBuffer();
    const cut=4+new DataView(bytes).getUint32(0);
    const images=await Promise.all([bytes.slice(4,cut),bytes.slice(cut)].map(
-     data=>createImageBitmap(new Blob([data],{type:'image/jpeg'}))));
+     data=>data.byteLength ? createImageBitmap(new Blob([data],{type:'image/jpeg'})) : null));
    try {
     await new Promise(resolve=>requestAnimationFrame(resolve));
     for(const [i,image] of images.entries()){
+     if(!image) continue;
      const c=canvases[i];
      if(c.width!==image.width || c.height!==image.height){
       c.width=image.width; c.height=image.height;
@@ -41,13 +42,13 @@ async function showPairs(){
      c.style.display='block';
      el('img'+roles[i]).style.display='none';
      el('wait'+roles[i]).style.display='none';
+     lastPaint[i]=performance.now();
+     painted[i].push(lastPaint[i]);
+     while(painted[i][0]<lastPaint[i]-2000) painted[i].shift();
     }
     sequence=next;
-    shown++;
-    lastPaint=performance.now();
-    painted.push(lastPaint);
-    while(painted[0]<lastPaint-2000) painted.shift();
-   } finally { images.forEach(image=>image.close()); }
+    stereo=images.every(Boolean);
+   } finally { images.forEach(image=>image?.close()); }
   } catch(e){ await new Promise(resolve=>setTimeout(resolve,500)); }
  }
 }
@@ -58,14 +59,15 @@ async function poll(){
   const ssh=s.heartbeat_ms!==null && s.heartbeat_ms<3500,live=ssh&&!!p.session;
   el('link').textContent=live?'Pi 연결됨':ssh?'SSH 연결 · 서비스 대기':'Pi 상태 수신 대기';el('link').className=live?'up':'warn';
   for(const [i,r] of ['A','B'].entries()){
-   const fresh=performance.now()-lastPaint<1200;
-   el('state'+r).textContent=fresh?'Tailscale · SSH 영상':live?'Pi 진단 영상 · SSH':'영상 지연 / 대기';el('state'+r).className=fresh?'up':'warn';
+   const fresh=performance.now()-lastPaint[i]<1200;
+   const preview=live && p.capture_age_ms?.[i]<1200 && p.rates[i]>0;
+   el('state'+r).textContent=fresh?(stereo?'스테레오 영상':'단독 영상'):preview?'Pi 진단 영상 · SSH':'카메라 영상 대기';el('state'+r).className=fresh?'up':'warn';
    const img=el('img'+r);
    el('canvas'+r).style.display=fresh?'block':'none';
-   img.style.display=!fresh&&live?'block':'none';
-   el('wait'+r).style.display=fresh||live?'none':'block';
-   if(!fresh&&live)img.src='/preview-'+r+'.jpg?t='+Date.now();
-   el('detail'+r).textContent='Pi 취득 '+fmt(live?p.rates[i]:null)+' FPS · 노트북 디코딩 '+s.fps[i]+' FPS · 화면 '+(painted.filter(t=>performance.now()-t<2000).length/2)+' FPS\n마지막 영상 '+fmt(s.age_ms[i])+' ms 전 · 프레임 오류 '+s.errors[i];
+   img.style.display=!fresh&&preview?'block':'none';
+   el('wait'+r).style.display=fresh||preview?'none':'block';
+   if(!fresh&&preview)img.src='/preview-'+r+'.jpg?t='+Date.now();
+   el('detail'+r).textContent='Pi 취득 '+fmt(live?p.rates[i]:null)+' FPS · 노트북 디코딩 '+s.fps[i]+' FPS · 화면 '+(painted[i].filter(t=>performance.now()-t<2000).length/2)+' FPS\n마지막 영상 '+fmt(s.age_ms[i])+' ms 전 · 프레임 오류 '+s.errors[i];
   }
   el('made').textContent=fmt(live?p.rates[2]:null);el('pairs').textContent=s.pairs_hz;
   el('gap').textContent=s.pair_age_ms===null?'—':Math.max(s.gap_ms,s.pair_age_ms)+' ms';
