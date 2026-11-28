@@ -2,6 +2,8 @@ param(
     [string]$Pi = "richard1of2@100.101.6.119",
     [string]$Python = "python",
     [string]$RollWeights,
+    [double]$CropHz = 4,
+    [Nullable[double]]$NotchHz,
     [string]$MotionCalibration,
     [string]$StereoCalibration,
     [ValidateSet("A","B")][string]$CalibrationLeft,
@@ -15,6 +17,8 @@ if (!$RollWeights) {
     if (Test-Path $model) { $RollWeights = $model }
 }
 $options = @("--ssh", $Pi)
+$options += @("--crop-hz", $CropHz.ToString([cultureinfo]::InvariantCulture))
+if ($null -ne $NotchHz) { $options += @("--notch-hz", $NotchHz.ToString([cultureinfo]::InvariantCulture)) }
 if ($MotionCalibration) { $options += @("--motion-calibration", (Resolve-Path $MotionCalibration).Path) }
 if ($RollWeights) { $options += @("--roll-weights", (Resolve-Path $RollWeights).Path) }
 if ($StereoCalibration -or $CalibrationLeft -or $CropLog) {

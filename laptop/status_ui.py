@@ -17,8 +17,10 @@ from urllib.parse import parse_qs, urlsplit
 
 if __package__:
     from .display_roll import DisplayRoll
+    from .crop_semantics import CropSemantics, split_for_time
 else:
     from display_roll import DisplayRoll
+    from crop_semantics import CropSemantics, split_for_time
 
 
 SSH = ("ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
@@ -26,14 +28,15 @@ SSH = ("ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
 
 
 class Monitor:
-    def __init__(self, roll_weights=None):
+    def __init__(self, roll_weights=None, crop_hz=4., notch_hz=None):
         self.lock = threading.Lock()
         self.pair_ready = threading.Condition(self.lock)
         self.sequence = 0
         self.decoded_total = [0, 0]
         self.crop_recorder = None
         self.motion = None
-        self.roll = DisplayRoll(roll_weights)
+        self.semantics = CropSemantics(roll_weights,crop_hz)
+        self.roll = DisplayRoll(self.semantics,crop_hz if notch_hz is None else notch_hz)
         self.connections = set()
         self.telemetry = {}
         self.status_time = 0
@@ -167,7 +170,9 @@ while True:
             def age(series):
                 return round((now-series[-1])*1000) if series else None
             return dict(motion=self.motion.status() if self.motion else None,
-                        roll_object_detector=self.roll.semantic_state, display_inverted=self.roll.inverted, pi=self.telemetry, heartbeat_ms=round((now-self.status_time)*1000)
+                        roll_object_detector=self.semantics.states["yolo"], vision=self.semantics.status(),
+                        orientation=self.roll.orientation(), notch_hz=self.roll.notch.hz,
+                        display_inverted=self.roll.orientation()=="inverted", pi=self.telemetry, heartbeat_ms=round((now-self.status_time)*1000)
                         if self.status_time else None,
                         fps=[sum(now-t < 2 for t in s)/2 for s in self.decoded],
                         age_ms=[age(s) for s in self.decoded],
@@ -182,7 +187,8 @@ def stream_ssh_pairs(proc, monitor):
     import numpy as np
 
     pending = queue.Queue(maxsize=4)
-    timed = monitor.motion is not None and monitor.telemetry.get("motion_timestamps")
+    timed = monitor.telemetry.get("motion_timestamps")
+    session = object()
     if monitor.motion:
         monitor.motion.reset()
 
@@ -207,10 +213,12 @@ def stream_ssh_pairs(proc, monitor):
                     with monitor.lock:
                         monitor.pipeline_errors[channel] += 1
                 else:
-                    if stamps and stamps[channel]:
+                    if monitor.motion and stamps and stamps[channel]:
                         observations.append((channel, stamps[channel]*1e-9, frame))
+                    stamp = (stamps[channel] if stamps and stamps[channel] else key)*1e-9
+                    monitor.semantics.submit(channel,frame,stamp,session,key*1e-9)
                     if not valid:
-                        monitor.roll.submit(channel, frame, time.monotonic())
+                        monitor.roll.submit(channel,frame,stamp,session,split_for_time(key*1e-9)=="train")
                     valid.append((channel, jpeg))
             if observations:
                 monitor.motion.submit(observations, monitor.telemetry.get("boot_id"))
@@ -236,7 +244,7 @@ def stream_ssh_pairs(proc, monitor):
                 if len(data) != 16:
                     break
                 stamps = struct.unpack("!QQ", data)
-            elif monitor.motion and monitor.telemetry.get("motion_timestamps"):
+            elif monitor.telemetry.get("motion_timestamps"):
                 break  # Reopen with timestamp metadata after discovery.
             if not left_size and not right_size:
                 request()
@@ -274,6 +282,8 @@ def main():
     parser.add_argument("--ssh", required=True, help="Pi SSH login and hostname")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--roll-weights", type=Path, help="Local YOLO detection weights for background estimation")
+    parser.add_argument("--crop-hz", type=float, default=4., help="Target crop batches per second per camera")
+    parser.add_argument("--notch-hz", type=float, help="Roll rate notch frequency (default: crop cadence, 0: bypass)")
     parser.add_argument("--stereo-calibration", type=Path)
     parser.add_argument("--crop-log", type=Path)
     parser.add_argument("--motion-calibration", type=Path, help="Per-camera floor calibration and optional measured motor model")
@@ -281,7 +291,10 @@ def main():
     args = parser.parse_args()
     if args.roll_weights and not args.roll_weights.is_file():
         parser.error("Roll detector weights file not found")
-    monitor = Monitor(args.roll_weights)
+    if not 0 < args.crop_hz <= 30 or (args.notch_hz is not None and not 0 <= args.notch_hz < 15):
+        parser.error("Crop rate must be in (0,30] Hz and notch in [0,15) Hz")
+    monitor = Monitor(args.roll_weights,args.crop_hz,args.notch_hz)
+    monitor.semantics.start()
     if args.motion_calibration:
         from laptop.motion_fusion import MotionFusion
         monitor.motion = MotionFusion(args.motion_calibration)
@@ -301,14 +314,20 @@ def main():
         def log_message(self, *args):
             pass
         def do_POST(self):
-            if self.path != "/reconnect":
+            if self.path not in ("/reconnect","/upright-reference"):
                 self.send_error(404)
                 return
-            if (self.headers.get("X-Dashboard-Action") != "reconnect" or
+            if (self.headers.get("X-Dashboard-Action") != self.path[1:] or
                     self.headers.get("Host") not in (f"127.0.0.1:{args.port}", f"localhost:{args.port}")):
                 self.send_error(403)
                 return
-            monitor.reconnect()
+            if self.path == "/reconnect":
+                monitor.reconnect()
+            elif time.monotonic()-monitor.roll.live <= .5:
+                monitor.roll.anchor.set()
+            else:
+                self.send_error(409,"Waiting for reliable camera motion")
+                return
             self.send_response(204)
             self.end_headers()
 

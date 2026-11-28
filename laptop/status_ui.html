@@ -8,6 +8,7 @@
 </style>
 <main><header><h1>Catapillar 로봇 상태</h1><div class="actions"><b aria-live="polite" id="link" class="warn">연결 대기</b><label>영상 방향 <select id="orientation" title="자동 모드는 시작할 때의 영상을 정방향으로 봅니다"><option value="auto">자동 · 영상 추정</option><option value="upright">정방향 고정</option><option value="inverted">180° 고정</option></select></label><button type="button" id="reconnect">Pi 다시 연결</button></div></header>
 <div class="cams" id="cams"></div>
+<section><h2>차체 방향 <span id="attitude">판정 대기</span></h2><button type="button" id="anchor">지금 자세를 정방향으로 설정</button><div class="detail" id="tracking"></div></section>
 <div class="stats"><article>Pi 생성 쌍/초<strong id="made">—</strong></article><article>노트북 완전 도착 쌍/초<strong id="pairs">—</strong></article><article>완전한 쌍의 최근 최장 간격<strong id="gap">—</strong></article></div>
 <section><h2>네트워크 · 서비스</h2><div class="detail" id="network">상태 패킷 대기</div></section>
 <section><h2>센서 · 보정</h2><div class="detail" id="sensors">상태 패킷 대기</div></section></main>
@@ -72,10 +73,24 @@ function updateOrientation(){
  el('cams').classList.toggle('inverted',mode==='auto'?estimatedInversion:mode==='inverted');
 }
 el('orientation').onchange=updateOrientation;
+el('anchor').onclick=async()=>{
+ try{
+  const r=await fetch('/upright-reference',{method:'POST',headers:{'X-Dashboard-Action':'upright-reference'}});
+  el('anchor').textContent=r.ok?'기준 설정 요청됨':'영상 확보 후 다시 설정';
+ }catch{el('anchor').textContent='기준 설정 재시도'}
+ setTimeout(()=>el('anchor').textContent='지금 자세를 정방향으로 설정',1500);
+};
 async function poll(){
  try {
   const response=await fetch('/status'), s=await response.json(),p=s.pi;
   estimatedInversion=!!s.display_inverted;
+  el('attitude').textContent=({upright:'정방향',inverted:'뒤집힘',unknown:'판정 대기'})[s.orientation]||'판정 대기';
+  if(s.vision){
+   const v=s.vision;
+   const rows=v.tracks.map((ts,i)=>roles[i]+' '+(s.age_ms[i]!=null&&s.age_ms[i]<500&&ts.length?ts.slice(0,4).map(t=>'#'+t.id+' '+t.class_name+' '+Math.round(100*t.background)+'%').join(' · '):'—'));
+   el('tracking').textContent='고정 배경 확률 · '+rows.join(' / ')+'\nYOLO '+v.workers.yolo+' · ConvNeXt '+v.workers.convnext+' · A/B 학습 갱신 '+v.updates.join('/')+' · 목표 '+v.crop_hz+' Hz · 회전율 노치 '+s.notch_hz+' Hz';
+   el('tracking').textContent+='\n학습 / 검증 / 테스트 처리 배치 '+['train','validation','test'].map(k=>v.split[k].batches).join(' / ')+' · 검증 / 테스트 기하 레이블 일치율 '+['validation','test'].map(k=>v.split[k].agreement==null?'—':Math.round(100*v.split[k].agreement)+'%').join(' / ');
+  }
   updateOrientation();
   const ssh=s.heartbeat_ms!==null && s.heartbeat_ms<3500,live=ssh&&!!p.session;
   el('link').textContent=live?'Pi 연결됨':ssh?'SSH 연결 · 서비스 대기':'Pi 상태 수신 대기';el('link').className=live?'up':'warn';
