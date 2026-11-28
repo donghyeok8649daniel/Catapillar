@@ -47,6 +47,8 @@ class RateNotch:
 
 
 class DisplayRoll:
+    reference_camera = 1  # B is the sole camera used for the upright/inverted bit.
+
     def __init__(self, semantics=None, notch_hz=0):
         self.pending = queue.Queue(maxsize=1)
         self.crops = ThreadPoolExecutor(max_workers=3, thread_name_prefix="roll-crop")
@@ -69,7 +71,8 @@ class DisplayRoll:
         self.initial_reference = True
 
     def submit(self, channel, frame, timestamp, session=None, train=True):
-        keep_latest(self.pending, (channel, frame, timestamp, session, train))
+        if channel == self.reference_camera:
+            keep_latest(self.pending, (channel, frame, timestamp, session, train))
 
     def orientation(self):
         if not self.referenced or time.monotonic()-self.live > .5:
@@ -85,6 +88,8 @@ class DisplayRoll:
                 self.previous = None
 
     def observe(self, channel, frame, timestamp, session=None, train=True):
+        if channel != self.reference_camera:
+            return
         gray = cv2.cvtColor(cv2.resize(frame, (320, 180)), cv2.COLOR_BGR2GRAY)
         old = self.previous
         adjacent = session is self.session and channel == self.source and 0 < timestamp - self.last_time < 0.5

@@ -35,11 +35,11 @@ class OrientedCasesTests(unittest.TestCase):
     def test_detected_flip_sends_one_bit_and_unchanged_jpegs(self):
         monitor = Monitor(notch_hz=4)
         scene = np.random.default_rng(2).integers(0,255,(180,320,3),dtype=np.uint8)
-        monitor.roll.observe(0,scene,0.)
+        monitor.roll.observe(1,scene,0.)
         for i in range(37):
             turned = cv2.warpAffine(scene,cv2.getRotationMatrix2D((160,90),5*i,1),(320,180),
                                     borderMode=cv2.BORDER_REFLECT)
-            monitor.roll.observe(0,turned,(i+1)/30)
+            monitor.roll.observe(1,turned,(i+1)/30)
         self.assertEqual(monitor.roll.orientation(),"inverted")
         # An asymmetric image makes 180-degree rotation distinguishable from mirroring.
         a = np.zeros((90,160,3),np.uint8)

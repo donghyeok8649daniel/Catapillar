@@ -178,7 +178,8 @@ while True:
                 return round((now-series[-1])*1000) if series else None
             return dict(motion=self.motion.status() if self.motion else None,
                         roll_object_detector=self.semantics.states["yolo"], vision=self.semantics.status(),
-                        orientation=self.roll.orientation(), notch_hz=self.roll.notch.hz,
+                        orientation=self.roll.orientation(), orientation_source="AB"[self.roll.source] if self.roll.source is not None else None,
+                        notch_hz=self.roll.notch.hz,
                         display_inverted=self.roll.display_inverted, pi=self.telemetry, heartbeat_ms=round((now-self.status_time)*1000)
                         if self.status_time else None,
                         fps=[sum(now-t < 2 for t in s)/2 for s in self.decoded],
@@ -200,7 +201,6 @@ def stream_ssh_pairs(proc, monitor):
         monitor.motion.reset()
 
     def decode():
-        reference_camera, last_reference = None, 0.
         while True:
             item = pending.get()
             if item is None:
@@ -209,7 +209,6 @@ def stream_ssh_pairs(proc, monitor):
             if monitor.crop_recorder:
                 monitor.crop_recorder.submit(key, images, time.monotonic(), monitor.telemetry.get("session"))
             valid = []
-            roll_inputs = {}
             observations = []
             for channel, jpeg in enumerate(images):
                 if not jpeg:
@@ -226,15 +225,8 @@ def stream_ssh_pairs(proc, monitor):
                         observations.append((channel, stamps[channel]*1e-9, frame))
                     stamp = (stamps[channel] if stamps and stamps[channel] else key)*1e-9
                     monitor.semantics.submit(channel,frame,stamp,session,key*1e-9)
-                    roll_inputs[channel] = (frame,stamp)
+                    monitor.roll.submit(channel,frame,stamp,session,split_for_time(key*1e-9)=="train")
                     valid.append((channel, jpeg))
-            now = time.monotonic()
-            if roll_inputs and reference_camera not in roll_inputs and now-last_reference >= .5:
-                reference_camera = next(iter(roll_inputs))
-            if reference_camera in roll_inputs:
-                frame,stamp = roll_inputs[reference_camera]
-                monitor.roll.submit(reference_camera,frame,stamp,session,split_for_time(key*1e-9)=="train")
-                last_reference = now
             if observations:
                 monitor.motion.submit(observations, monitor.telemetry.get("boot_id"))
             for channel, jpeg in valid:

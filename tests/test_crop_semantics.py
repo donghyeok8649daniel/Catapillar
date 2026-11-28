@@ -60,10 +60,10 @@ class CropLearningTests(unittest.TestCase):
     def test_reference_expires_on_missing_view(self):
         roll = DisplayRoll()
         im = np.random.default_rng(4).integers(0,255,(180,320,3),dtype=np.uint8)
-        roll.observe(0,im,1.)
+        roll.observe(1,im,1.)
         self.assertEqual(roll.orientation(),"unknown")
         roll.anchor.set()
-        roll.observe(0,im,1.1)
+        roll.observe(1,im,1.1)
         self.assertEqual(roll.orientation(),"upright")
-        roll.observe(0,im,2.)
+        roll.observe(1,im,2.)
         self.assertEqual(roll.orientation(),"unknown")
