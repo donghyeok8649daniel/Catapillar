@@ -7,6 +7,11 @@ import time
 import cv2
 import numpy as np
 
+if __package__:
+    from .scene_cases import SceneCases
+else:
+    from scene_cases import SceneCases
+
 
 # Coordinates in the same reduced view used by the roll estimator.
 TILES = [(x, y, x+160, y+90) for y in (0,90) for x in (0,160)]
@@ -133,12 +138,24 @@ class OnlineBackground:
         net = convnext_tiny(weights=ConvNeXt_Tiny_Weights.DEFAULT).to(self.device).eval()
         net.classifier[2] = torch.nn.Identity()
         self.encoder = net.requires_grad_(False)
+        self.heads = [OrderedDict(), OrderedDict()]
+        self.mean = torch.tensor([.485,.456,.406], device=self.device)[None,:,None,None]
+        self.std = torch.tensor([.229,.224,.225], device=self.device)[None,:,None,None]
+
+    def select_case(self, channel, case):
+        heads = self.heads[channel]
+        if case in heads:
+            heads.move_to_end(case)
+            self.head,self.optimizer = heads[case]
+            return
+        torch = self.torch
         self.head = torch.nn.Linear(768, 1).to(self.device)
         torch.nn.init.zeros_(self.head.weight)
         torch.nn.init.zeros_(self.head.bias)
         self.optimizer = torch.optim.SGD(self.head.parameters(), lr=.005, weight_decay=.005)
-        self.mean = torch.tensor([.485,.456,.406], device=self.device)[None,:,None,None]
-        self.std = torch.tensor([.229,.224,.225], device=self.device)[None,:,None,None]
+        heads[case] = (self.head,self.optimizer)
+        if len(heads) > 12:
+            heads.popitem(last=False)
 
     def step(self, crops, labels, train):
         torch = self.torch
@@ -174,7 +191,9 @@ class CropSemantics:
             self.states["yolo"] = "off"
         self.completed = {k:[0,0] for k in self.queues}
         self.updates = [0,0]
-        self.train_classes = np.zeros((2,2),dtype=np.int64)
+        self.catalogs = [SceneCases(),SceneCases()]
+        self.contexts = [None,None]
+        self.case_stats = [{},{}]
         self.metrics = {s:dict(batches=0, labels=0, correct=0, loss_sum=0.) for s in ("train","validation","test")}
 
     def start(self):
@@ -193,10 +212,25 @@ class CropSemantics:
             return
         interval = 1/self.hz
         self.next_due[channel] += (1+math.floor(max(0.,stamp-self.next_due[channel])/interval))*interval
+        catalog = self.catalogs[channel]
+        case = catalog.assign(frame,stamp,session)
+        with self.lock:
+            context = self.contexts[channel]
+            if case is None:
+                self.contexts[channel] = None
+                return
+            if context is None or context[0] is not session or context[1] != case:
+                context = (session,case)
+                self.contexts[channel] = context
+                adjacent = False
+            stats = self.case_stats[channel]
+            stats.setdefault(case,dict(negative=0,positive=0,updates=0))
+            for expired in stats.keys()-catalog.references.keys():
+                del stats[expired]
         for kind, jobs in self.queues.items():
             if self.states[kind] not in ("off","unavailable"):
                 previous = old[2] if adjacent and old[3] == split else None
-                jobs.put(channel, (session,stamp,frame,previous,split))
+                jobs.put(channel, (context,stamp,frame,previous,split))
 
     def work(self, kind):
         try:
@@ -209,7 +243,8 @@ class CropSemantics:
                 model = OnlineBackground()
             self.states[kind] = "ready"
             while True:
-                channel,(session,stamp,raw,previous,split) = self.queues[kind].get()
+                channel,(context,stamp,raw,previous,split) = self.queues[kind].get()
+                session,case = context
                 image = cv2.resize(raw,(320,180))
                 crops = [image[y:b,x:r] for x,y,r,b in TILES]
                 updated = False
@@ -225,22 +260,24 @@ class CropSemantics:
                     boxes = boxes[np.argsort(-boxes[:,4])[:12]]
                     old = cv2.resize(previous,(320,180)) if previous is not None else None
                     evidence = background_targets(old,image,boxes[:,:4],exclude=boxes[:,:4]) if len(boxes) else []
-                    if sessions[channel] is not session:
+                    if sessions[channel] is not context:
                         beliefs[channel] = ObjectBeliefs()
-                        sessions[channel] = session
+                        sessions[channel] = context
                     # A head trained only on stationary scenery cannot identify independent motion.
                     with self.lock:
-                        balanced = self.train_classes[channel].min() >= 4
+                        stats = self.case_stats[channel].get(case,{})
+                        balanced = min(stats.get("positive",0),stats.get("negative",0)) >= 4
                     learned = self.recent("convnext",channel,stamp,session) if balanced else None
                     value = beliefs[channel].update(stamp,boxes,evidence,learned)
                     for track in value:
                         track["class_name"] = model.names[track["cls"]]
                 else:
+                    model.select_case(channel,case)
                     old = cv2.resize(previous,(320,180)) if previous is not None else None
                     labels = background_targets(old,image)
                     value,updated = model.step(crops, labels, train=split=="train")
                 with self.lock:
-                    self.results[kind][channel] = (session,stamp,value,time.monotonic())
+                    self.results[kind][channel] = (context,stamp,value,time.monotonic())
                     self.completed[kind][channel] += 1
                     self.updates[channel] += int(updated)
                     if kind == "convnext":
@@ -248,8 +285,11 @@ class CropSemantics:
                         valid = np.isfinite(labels)
                         scores = np.clip(value[valid],1e-6,1-1e-6)
                         y = labels[valid]
-                        if split == "train":
-                            self.train_classes[channel] += [int((y < .5).sum()),int((y >= .5).sum())]
+                        case_stat = self.case_stats[channel].get(case)
+                        if split == "train" and case_stat is not None:
+                            case_stat["negative"] += int((y < .5).sum())
+                            case_stat["positive"] += int((y >= .5).sum())
+                            case_stat["updates"] += int(updated)
                         m["batches"] += 1
                         m["labels"] += int(valid.sum())
                         m["correct"] += int(((scores>=.5)==(y>=.5)).sum())
@@ -261,16 +301,21 @@ class CropSemantics:
     def recent(self, kind, channel, stamp, session):
         with self.lock:
             result = self.results[kind][channel]
-        if result and result[0] is session and 0 <= stamp-result[1] <= min(.5,2/self.hz):
+            context = self.contexts[channel]
+        if result and context and result[0] is context and context[0] is session and 0 <= stamp-result[1] <= min(.5,2/self.hz):
             return result[2]
         return None
 
     def status(self):
         with self.lock:
             return dict(crop_hz=self.hz, workers=self.states.copy(), updates=self.updates.copy(),
+                        cases=[dict(active=ctx[1] if ctx else None, count=len(stats),
+                                    updates=stats[ctx[1]]["updates"] if ctx else 0)
+                               for ctx,stats in zip(self.contexts,self.case_stats)],
                         split={s:dict(batches=m["batches"],labels=m["labels"],
                                       agreement=m["correct"]/m["labels"] if m["labels"] else None,
                                       bce=m["loss_sum"]/m["labels"] if m["labels"] else None)
                                for s,m in self.metrics.items()},
-                        tracks=[r[2] if r and time.monotonic()-r[3] < .6 else [] for r in self.results["yolo"]],
+                        tracks=[r[2] if r and r[0] is ctx and time.monotonic()-r[3] < .6 else []
+                                for r,ctx in zip(self.results["yolo"],self.contexts)],
                         batches={k:v.copy() for k,v in self.completed.items()})

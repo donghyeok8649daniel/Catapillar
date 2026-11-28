@@ -48,6 +48,8 @@ class Monitor:
 
     def reset(self):
         self.frames = [b"", b""]
+        self.frame_bits = [0,0]
+        self.preview_bit = self.pair_bit = self.display_bit = 0
         self.decoded = [deque(maxlen=300), deque(maxlen=300)]
         self.waiting = [OrderedDict(), OrderedDict()]
         self.latest_display = self.latest_pair = None
@@ -59,10 +61,13 @@ class Monitor:
         now = time.monotonic()
         with self.lock:
             self.frames[channel] = jpeg
+            bit = int(self.roll.display_inverted)
+            self.frame_bits[channel] = bit
             self.decoded[channel].append(now)
             self.decoded_total[channel] += 1
             if key is None:
                 self.latest_display = (b"", jpeg) if channel else (jpeg, b"")
+                self.display_bit = bit
                 self.sequence += 1
                 self.pair_ready.notify_all()
                 return
@@ -71,6 +76,7 @@ class Monitor:
                 counterpart = other.pop(key)
                 self.latest_pair = (counterpart, jpeg) if channel else (jpeg, counterpart)
                 self.latest_display = self.latest_pair
+                self.pair_bit = self.display_bit = bit
                 self.sequence += 1
                 self.pair_sequence = self.sequence
                 self.pair_ready.notify_all()
@@ -159,6 +165,7 @@ while True:
                                 self.pair_total = self.stalls = 0
                                 self.max_gap = 0
                             self.previews = images
+                            self.preview_bit = int(self.roll.display_inverted)
                             self.telemetry, self.status_time = packet, time.monotonic()
             except (OSError, ValueError, KeyError):
                 pass
@@ -172,7 +179,7 @@ while True:
             return dict(motion=self.motion.status() if self.motion else None,
                         roll_object_detector=self.semantics.states["yolo"], vision=self.semantics.status(),
                         orientation=self.roll.orientation(), notch_hz=self.roll.notch.hz,
-                        display_inverted=self.roll.orientation()=="inverted", pi=self.telemetry, heartbeat_ms=round((now-self.status_time)*1000)
+                        display_inverted=self.roll.display_inverted, pi=self.telemetry, heartbeat_ms=round((now-self.status_time)*1000)
                         if self.status_time else None,
                         fps=[sum(now-t < 2 for t in s)/2 for s in self.decoded],
                         age_ms=[age(s) for s in self.decoded],
@@ -193,6 +200,7 @@ def stream_ssh_pairs(proc, monitor):
         monitor.motion.reset()
 
     def decode():
+        reference_camera, last_reference = None, 0.
         while True:
             item = pending.get()
             if item is None:
@@ -201,6 +209,7 @@ def stream_ssh_pairs(proc, monitor):
             if monitor.crop_recorder:
                 monitor.crop_recorder.submit(key, images, time.monotonic(), monitor.telemetry.get("session"))
             valid = []
+            roll_inputs = {}
             observations = []
             for channel, jpeg in enumerate(images):
                 if not jpeg:
@@ -217,9 +226,15 @@ def stream_ssh_pairs(proc, monitor):
                         observations.append((channel, stamps[channel]*1e-9, frame))
                     stamp = (stamps[channel] if stamps and stamps[channel] else key)*1e-9
                     monitor.semantics.submit(channel,frame,stamp,session,key*1e-9)
-                    if not valid:
-                        monitor.roll.submit(channel,frame,stamp,session,split_for_time(key*1e-9)=="train")
+                    roll_inputs[channel] = (frame,stamp)
                     valid.append((channel, jpeg))
+            now = time.monotonic()
+            if roll_inputs and reference_camera not in roll_inputs and now-last_reference >= .5:
+                reference_camera = next(iter(roll_inputs))
+            if reference_camera in roll_inputs:
+                frame,stamp = roll_inputs[reference_camera]
+                monitor.roll.submit(reference_camera,frame,stamp,session,split_for_time(key*1e-9)=="train")
+                last_reference = now
             if observations:
                 monitor.motion.submit(observations, monitor.telemetry.get("boot_id"))
             for channel, jpeg in valid:
@@ -308,6 +323,11 @@ def main():
     threading.Thread(target=monitor.roll.run, name="display-roll", daemon=True).start()
     threading.Thread(target=monitor.telemetry_loop, args=(args.ssh,), daemon=True).start()
     threading.Thread(target=receive_ssh_pairs, args=(monitor, args.ssh), daemon=True).start()
+    with ThreadingHTTPServer(("127.0.0.1", args.port), dashboard_handler(monitor,args)) as server:
+        server.serve_forever()
+
+
+def dashboard_handler(monitor, args):
     html = Path(__file__).with_name("status_ui.html").read_bytes()
 
     class Handler(BaseHTTPRequestHandler):
@@ -334,11 +354,13 @@ def main():
         def do_GET(self):
             url = urlsplit(self.path)
             route = url.path
+            query = parse_qs(url.query)
+            bit = None
             if route == "/":
                 body, mime = html, "text/html; charset=utf-8"
             elif route in ("/pair", "/display"):
                 try:
-                    after = int(parse_qs(url.query).get("after", ["0"])[0])
+                    after = int(query.get("after", ["0"])[0])
                 except ValueError:
                     self.send_error(400)
                     return
@@ -348,11 +370,13 @@ def main():
                             lambda: monitor.latest_pair and monitor.pair_sequence != after, timeout=2)
                         if ready:
                             seq, (left, right) = monitor.pair_sequence, monitor.latest_pair
+                            bit = monitor.pair_bit
                     else:
                         ready = monitor.pair_ready.wait_for(
                             lambda: monitor.latest_display and monitor.sequence != after, timeout=2)
                         if ready:
                             seq, (left, right) = monitor.sequence, monitor.latest_display
+                            bit = monitor.display_bit
                 if not ready:
                     self.send_response(204)
                     self.send_header("Cache-Control", "no-store")
@@ -364,14 +388,19 @@ def main():
                 body, mime = json.dumps(dict(monitor.status(), ssh_target=args.ssh)).encode(), "application/json"
             elif route in ("/A.jpg", "/B.jpg", "/preview-A.jpg", "/preview-B.jpg"):
                 with monitor.lock:
-                    source = monitor.previews if route.startswith("/preview-") else monitor.frames
-                    body = source[int(route.endswith("B.jpg"))]
+                    channel = int(route.endswith("B.jpg"))
+                    if route.startswith("/preview-"):
+                        body,bit = monitor.previews[channel],monitor.preview_bit
+                    else:
+                        body,bit = monitor.frames[channel],monitor.frame_bits[channel]
                 if not body:
                     self.send_error(503); return
                 mime = "image/jpeg"
             else:
                 self.send_error(404); return
             self.send_response(200)
+            if bit is not None:
+                self.send_header("X-Frame-Inverted", str(bit))
             if route in ("/pair", "/display"):
                 self.send_header("X-Pair-Sequence", str(seq))
             self.send_header("Content-Type", mime)
@@ -379,8 +408,7 @@ def main():
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(body)
-    with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
-        server.serve_forever()
+    return Handler
 
 
 

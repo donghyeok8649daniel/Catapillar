@@ -65,6 +65,8 @@ class DisplayRoll:
         self.last_time = 0
         self.angle = 0.0
         self.inverted = False
+        self.display_inverted = False
+        self.initial_reference = True
 
     def submit(self, channel, frame, timestamp, session=None, train=True):
         keep_latest(self.pending, (channel, frame, timestamp, session, train))
@@ -95,6 +97,8 @@ class DisplayRoll:
         if self.anchor.is_set():
             self.anchor.clear()
             self.angle, self.inverted, self.referenced = 0.,False,True
+            self.initial_reference = False
+            self.display_inverted = False
             self.last_fit, self.live = timestamp,time.monotonic()
             self.notch.low = None
             return
@@ -163,6 +167,9 @@ class DisplayRoll:
             gradient = features.T @ ((agrees - prob)*balance) / balance.sum()
             self.coefficients = np.clip(self.coefficients + 0.03*gradient, -5, 5)
         dt = timestamp-previous_time
+        if self.initial_reference:
+            self.angle, self.inverted, self.referenced = 0.,False,True
+            self.initial_reference = False
         delta = self.notch.apply(delta/dt, dt)*dt
         self.last_fit, self.live = timestamp,time.monotonic()
         self.angle = (self.angle + delta + 180) % 360 - 180
@@ -170,3 +177,5 @@ class DisplayRoll:
             self.inverted = True
         elif abs(self.angle) < 75:
             self.inverted = False
+        if self.referenced:
+            self.display_inverted = self.inverted

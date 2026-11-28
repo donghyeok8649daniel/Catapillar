@@ -2,9 +2,8 @@
 <html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Catapillar · 로봇 상태</title>
 <style>
-*{box-sizing:border-box}body{margin:0;background:#0e1820;color:#ebf1f5;font:16px/1.5 "Inter","Malgun Gothic",sans-serif}main{max-width:1140px;margin:auto;padding:28px}header,.bar{display:flex;align-items:center;justify-content:space-between;gap:14px}h1{font-size:26px;margin:0}h2{font-size:17px;margin:0 0 12px}section,article{background:#17252f;border:1px solid #344650;border-radius:10px;padding:18px}section{margin-top:16px}.cams,.stats{display:grid;gap:14px;margin-top:16px}.cams{grid-template-columns:repeat(2,1fr)}.stats{grid-template-columns:repeat(3,1fr)}.stats article{color:#b6c6cf}.stats strong{display:block;font:600 29px/1.6 monospace;color:#e8fbff}.video{aspect-ratio:16/9;background:#091219;display:grid;place-items:center;color:#84969f}.video canvas,.video img{width:100%;display:none}.detail{color:#bccbd3;font-size:14px;margin:8px 0 0;white-space:pre-line}.up{color:#7de3c4}.warn{color:#ffc888}@media(max-width:720px){main{padding:14px}.cams,.stats{grid-template-columns:1fr}}
+*{box-sizing:border-box}body{margin:0;background:#0e1820;color:#ebf1f5;font:16px/1.5 "Inter","Malgun Gothic",sans-serif}main{max-width:1140px;margin:auto;padding:28px}header,.bar{display:flex;align-items:center;justify-content:space-between;gap:14px}h1{font-size:26px;margin:0}h2{font-size:17px;margin:0 0 12px}section,article{background:#17252f;border:1px solid #344650;border-radius:10px;padding:18px}section{margin-top:16px}.cams,.stats{display:grid;gap:14px;margin-top:16px}.cams{grid-template-columns:repeat(2,1fr)}.stats{grid-template-columns:repeat(3,1fr)}.stats article{color:#b6c6cf}.stats strong{display:block;font:600 29px/1.6 monospace;color:#e8fbff}.video{aspect-ratio:16/9;background:#091219;display:grid;place-items:center;color:#84969f}.video canvas{width:100%;display:none}.detail{color:#bccbd3;font-size:14px;margin:8px 0 0;white-space:pre-line}.up{color:#7de3c4}.warn{color:#ffc888}@media(max-width:720px){main{padding:14px}.cams,.stats{grid-template-columns:1fr}}
 .actions{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.actions button{background:#243847;color:#ebf1f5;border:1px solid #567281;border-radius:6px;padding:7px 12px;cursor:pointer}.actions button:disabled{opacity:.65;cursor:wait}
-.cams.inverted .video canvas,.cams.inverted .video img{transform:rotate(180deg)}
 </style>
 <main><header><h1>Catapillar 로봇 상태</h1><div class="actions"><b aria-live="polite" id="link" class="warn">연결 대기</b><label>영상 방향 <select id="orientation" title="자동 모드는 시작할 때의 영상을 정방향으로 봅니다"><option value="auto">자동 · 영상 추정</option><option value="upright">정방향 고정</option><option value="inverted">180° 고정</option></select></label><button type="button" id="reconnect">Pi 다시 연결</button></div></header>
 <div class="cams" id="cams"></div>
@@ -14,13 +13,32 @@
 <section><h2>센서 · 보정</h2><div class="detail" id="sensors">상태 패킷 대기</div></section></main>
 <script>
 const el=id=>document.getElementById(id);
-for(const role of ['A','B'])el('cams').insertAdjacentHTML('beforeend','<article><div class="bar"><h2>카메라 '+role+'</h2><b id="state'+role+'"></b></div><div class="video"><span id="wait'+role+'">영상 대기</span><canvas role="img" aria-label="카메라 '+role+'" id="canvas'+role+'"></canvas><img alt="카메라 '+role+'" id="img'+role+'"></div><p class="detail" id="detail'+role+'"></p></article>');
+for(const role of ['A','B'])el('cams').insertAdjacentHTML('beforeend','<article><div class="bar"><h2>카메라 '+role+'</h2><b id="state'+role+'"></b></div><div class="video"><span id="wait'+role+'">영상 대기</span><canvas role="img" aria-label="카메라 '+role+'" id="canvas'+role+'"></canvas></div><p class="detail" id="detail'+role+'"></p></article>');
 const fmt=v=>v==null?'—':v;
 const painted=[[],[]], lastPaint=[-Infinity,-Infinity];
 let stereo=false;
 const roles=['A','B'];
 const canvases=roles.map(r=>el('canvas'+r));
 const contexts=canvases.map(c=>c.getContext('2d', {alpha:false}));
+function drawFrame(i,image,bit){
+ const canvas=canvases[i],ctx=contexts[i],mode=el('orientation').value;
+ if(canvas.width!==image.width||canvas.height!==image.height){
+  canvas.width=image.width; canvas.height=image.height;
+ }
+ const flip=mode==='auto'?bit==='1':mode==='inverted';
+ ctx.save();
+ if(flip) ctx.setTransform(-1,0,0,-1,canvas.width,canvas.height);
+ ctx.drawImage(image,0,0);
+ ctx.restore();
+ canvas.style.display='block';
+}
+async function drawPreview(i){
+ const r=await fetch('/preview-'+roles[i]+'.jpg',{cache:'no-store'});
+ if(!r.ok) return;
+ const image=await createImageBitmap(await r.blob());
+ try{if(performance.now()-lastPaint[i]>=1200) drawFrame(i,image,r.headers.get('X-Frame-Inverted'));}
+ finally{image.close();}
+}
 async function showPairs(){
  let sequence='0';
  while(true){
@@ -37,13 +55,7 @@ async function showPairs(){
     await new Promise(resolve=>requestAnimationFrame(resolve));
     for(const [i,image] of images.entries()){
      if(!image) continue;
-     const c=canvases[i];
-     if(c.width!==image.width || c.height!==image.height){
-      c.width=image.width; c.height=image.height;
-     }
-     contexts[i].drawImage(image,0,0);
-     c.style.display='block';
-     el('img'+roles[i]).style.display='none';
+     drawFrame(i,image,response.headers.get('X-Frame-Inverted'));
      el('wait'+roles[i]).style.display='none';
      lastPaint[i]=performance.now();
      painted[i].push(lastPaint[i]);
@@ -67,12 +79,6 @@ el('reconnect').onclick=async()=>{
  } catch(e){button.textContent='요청 실패 · 다시 시도';}
  setTimeout(()=>{button.disabled=false;button.textContent='Pi 다시 연결';},2000);
 };
-let estimatedInversion=false;
-function updateOrientation(){
- const mode=el('orientation').value;
- el('cams').classList.toggle('inverted',mode==='auto'?estimatedInversion:mode==='inverted');
-}
-el('orientation').onchange=updateOrientation;
 el('anchor').onclick=async()=>{
  try{
   const r=await fetch('/upright-reference',{method:'POST',headers:{'X-Dashboard-Action':'upright-reference'}});
@@ -83,27 +89,29 @@ el('anchor').onclick=async()=>{
 async function poll(){
  try {
   const response=await fetch('/status'), s=await response.json(),p=s.pi;
-  estimatedInversion=!!s.display_inverted;
   el('attitude').textContent=({upright:'정방향',inverted:'뒤집힘',unknown:'판정 대기'})[s.orientation]||'판정 대기';
   if(s.vision){
    const v=s.vision;
+   if(v.cases){
+    for(const [i,c] of v.cases.entries()){
+     el('detail'+roles[i]).dataset.scene=c.active==null?'장면 전환 확인 중':'장면 '+roles[i]+'-'+c.active+' · 이 장면 학습 '+c.updates+'회';
+    }
+   }
    const rows=v.tracks.map((ts,i)=>roles[i]+' '+(s.age_ms[i]!=null&&s.age_ms[i]<500&&ts.length?ts.slice(0,4).map(t=>'#'+t.id+' '+t.class_name+' '+Math.round(100*t.background)+'%').join(' · '):'—'));
    el('tracking').textContent='고정 배경 확률 · '+rows.join(' / ')+'\nYOLO '+v.workers.yolo+' · ConvNeXt '+v.workers.convnext+' · A/B 학습 갱신 '+v.updates.join('/')+' · 목표 '+v.crop_hz+' Hz · 회전율 노치 '+s.notch_hz+' Hz';
    el('tracking').textContent+='\n학습 / 검증 / 테스트 처리 배치 '+['train','validation','test'].map(k=>v.split[k].batches).join(' / ')+' · 검증 / 테스트 기하 레이블 일치율 '+['validation','test'].map(k=>v.split[k].agreement==null?'—':Math.round(100*v.split[k].agreement)+'%').join(' / ');
   }
-  updateOrientation();
   const ssh=s.heartbeat_ms!==null && s.heartbeat_ms<3500,live=ssh&&!!p.session;
   el('link').textContent=live?'Pi 연결됨':ssh?'SSH 연결 · 서비스 대기':'Pi 상태 수신 대기';el('link').className=live?'up':'warn';
   for(const [i,r] of ['A','B'].entries()){
    const fresh=performance.now()-lastPaint[i]<1200;
    const preview=live && p.capture_age_ms?.[i]<1200 && p.rates[i]>0;
    el('state'+r).textContent=fresh?(stereo?'스테레오 영상':'단독 영상'):preview?'Pi 진단 영상 · SSH':'카메라 영상 대기';el('state'+r).className=fresh?'up':'warn';
-   const img=el('img'+r);
-   el('canvas'+r).style.display=fresh?'block':'none';
-   img.style.display=!fresh&&preview?'block':'none';
+   if(!fresh&&!preview) el('canvas'+r).style.display='none';
    el('wait'+r).style.display=fresh||preview?'none':'block';
-   if(!fresh&&preview)img.src='/preview-'+r+'.jpg?t='+Date.now();
+   if(!fresh&&preview)await drawPreview(i).catch(()=>{});
    el('detail'+r).textContent='Pi 취득 '+fmt(live?p.rates[i]:null)+' FPS · 노트북 디코딩 '+s.fps[i]+' FPS · 화면 '+(painted[i].filter(t=>performance.now()-t<2000).length/2)+' FPS\n마지막 영상 '+fmt(s.age_ms[i])+' ms 전 · 프레임 오류 '+s.errors[i];
+   if(fresh&&el('detail'+r).dataset.scene) el('detail'+r).textContent+='\n'+el('detail'+r).dataset.scene;
   }
   el('made').textContent=fmt(live?p.rates[2]:null);el('pairs').textContent=s.pairs_hz;
   el('gap').textContent=s.pair_age_ms===null?'—':Math.max(s.gap_ms,s.pair_age_ms)+' ms';
